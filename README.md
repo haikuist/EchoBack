@@ -9,7 +9,7 @@
 [![Status: experimental](https://img.shields.io/badge/status-experimental-orange.svg)](https://github.com/haikuist/echoback)
 
 [![echoback](https://github-readme-stats.vercel.app/api/pin/?username=haikuist&repo=echoback&theme=dark&hide_border=true)](https://github.com/haikuist/echoback)
-**You corrected it three times. The fourth time, it does it again. EchoBack makes corrections stick.**
+**You corrected it once. It should never need correcting again. EchoBack makes corrections stick.**
 
 Strong models rarely fail from lack of ability. They fail by repeating the exact mistake you already corrected: the same format you banned, the same file they were told not to touch, the same apology followed by the same behavior next session. Rules in a config file get skimmed, saved memories get ignored, and every new session starts from zero.
 
@@ -38,7 +38,7 @@ The repair protocol itself is stateless. Versions 0.3-0.5 added only the pieces 
 
 ## The behavior change
 
-**Before:** You told the agent three times: never edit generated files, change the source instead. New session, same task — it edits the generated file again, apologizes, and promises to remember. It won't.
+**Before:** You told the agent once: never edit generated files, change the source instead. New session, same task — it edits the generated file again, apologizes, and promises to remember. It won't.
 
 **After:** The first correction became a candidate rule; you approved it once. Next session it is loaded before work starts, and when the task touches generated files the rule is injected again:
 

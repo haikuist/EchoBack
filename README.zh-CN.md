@@ -8,7 +8,7 @@
 [![状态：实验版](https://img.shields.io/badge/status-experimental-orange.svg)](https://github.com/haikuist/echoback)
 
 [![echoback](https://github-readme-stats.vercel.app/api/pin/?username=haikuist&repo=echoback&theme=dark&hide_border=true)](https://github.com/haikuist/echoback)
-**你纠正过它三次，第四次它还犯。EchoBack 让纠正真正生效。**
+**你纠正它一次，它就该记住。EchoBack 让纠正真正生效。**
 
 强模型很少输在能力上，输在重复你已经纠正过的同一个错误：你禁掉的格式、你说过别碰的文件、道完歉下个会话照犯。写进配置文件的规则会被略读，存下的记忆会被无视，每个新会话都从零开始。
 
@@ -37,7 +37,7 @@ EchoBack 是套在模型外面的 harness，不是往链路里再塞一个模型
 
 ## 带来的行为变化
 
-**改进前：**你跟 Agent 说了三次：不要改生成文件，改源文件重新生成。新会话、同样的任务——它又改了生成文件，道歉，保证下次记住。它记不住。
+**改进前：**你跟 Agent 说过一次：不要改生成文件，改源文件重新生成。新会话、同样的任务——它又改了生成文件，道歉，保证下次记住。它记不住。
 
 **改进后：**第一次纠正就变成候选规则，你批准一次。下个会话开工前它已被加载，任务碰到生成文件时规则再次注入：
 
