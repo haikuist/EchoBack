@@ -15,6 +15,8 @@ Strong models rarely fail from lack of ability. They fail by repeating the exact
 
 EchoBack is a harness around the model, not another model in the loop. When you correct the agent, the correction becomes a candidate rule. You approve it once, and from then on it is injected back at the moment it matters — session start and task turns that match — under a hard budget, so it cannot bloat into another ignored wall of text. Rework also stays minimal: fix what was criticized, keep what already worked.
 
+There is a second half after the correction: how the agent behaves when it gets criticized. The usual response is an apology plus a full rewrite — the parts that worked get destroyed along with the defect, which then returns in a new shape. EchoBack's recovery protocol sends the agent back to the original goal and the current deliverable first, separates real defects from unsupported claims, repairs only the smallest verified gap, and preserves what already worked. One verifiable unit at a time, one high-value question at most, and honest limits instead of fake completion.
+
 Here, "harness" means the guardrails around the model: no extra model call to decide what to remember, no embedding search, and no background rewriting of your setup. A deterministic local helper stores short rule text with `project` (default) or `global` scope and loads it back under fixed limits.
 
 ### The approval gate is the design
