@@ -12336,5 +12336,161 @@ process.stdout.write(JSON.stringify({
         self.assertFalse(js_mutes.exists() and any(json.loads(js_mutes.read_text(encoding="utf-8"))["mutes"].values()))
 
 
+    # --- Winter-trial real-miss regression fixes (P0/P1) -------------------
+
+    def test_fix_en_bare_imperative_cues_capture_positives(self) -> None:
+        cases = {
+            "Still wrong — store timestamps in UTC, not local time.": "store timestamps in UTC, not local time",
+            "Wrong again, round money with Decimal quantize(ROUND_HALF_UP), not round().": "round money with Decimal quantize(ROUND_HALF_UP), not round()",
+            "You misunderstood: read settings from environment variables, not hardcoded values.": "read settings from environment variables, not hardcoded values",
+            "Still wrong, save tokens in environment variables, not in source": "save tokens in environment variables, not in source",
+            "Wrong again: format durations as ISO 8601 strings": "format durations as ISO 8601 strings",
+        }
+        js_results = self.run_dsh_ops(
+            [{"name": "extractCandidate", "args": [p]} for p in cases]
+        )
+        for index, (prompt, expected) in enumerate(cases.items()):
+            self.assertEqual(RR.extract_candidate_rule(prompt), expected, prompt)
+            self.assertEqual(js_results[index]["result"], expected, prompt)
+            store = Path(self._temp.name) / f"bare-imp-pos-{index}.json"
+            context, rules = self._py_hook_in_store(prompt, store)
+            self.assertIn("Candidate rule for user approval", context, prompt)
+            self.assertEqual([r["then"] for r in rules], [expected], prompt)
+            self.assertEqual(rules[0]["status"], "suggested", prompt)
+
+    def test_fix_en_bare_imperative_cues_reject_non_rule_imperatives(self) -> None:
+        negatives = [
+            "read the docs first",
+            "please store this somewhere",
+            "still wrong, read the docs first",
+            "Wrong again, read the README carefully",
+            "Still wrong, write down what you tried",
+        ]
+        js_results = self.run_dsh_ops(
+            [{"name": "extractCandidate", "args": [p]} for p in negatives]
+        )
+        for index, prompt in enumerate(negatives):
+            self.assertEqual(RR.extract_candidate_rule(prompt), "", prompt)
+            self.assertEqual(js_results[index]["result"], "", prompt)
+            store = Path(self._temp.name) / f"bare-imp-neg-{index}.json"
+            context, rules = self._py_hook_in_store(prompt, store)
+            self.assertNotIn("Candidate rule for user approval", context, prompt)
+            self.assertEqual(rules, [], prompt)
+            self.assertFalse(store.exists(), prompt)
+
+    def test_fix_still_not_right_rework_signal_and_negation_guards(self) -> None:
+        en14 = "Still not right, READMEs should start with a one-line description, then a Setup section."
+        self.assertTrue(RR._REWORK_SIGNAL_RE.search(RR._normalize_text(en14)))
+        en14_then = RR.extract_candidate_rule(en14)
+        self.assertTrue(en14_then, en14)
+        self.assertIn("one-line description", en14_then)
+        store = Path(self._temp.name) / "still-not-right-en14.json"
+        _ctx, rules = self._py_hook_in_store(en14, store)
+        self.assertEqual([r["then"] for r in rules], [en14_then])
+        self.assertEqual(rules[0]["status"], "suggested")
+
+        exact_cases = {
+            "Still not right, the changelog should group entries by type, not by date.": "the changelog should group entries by type, not by date",
+            "Not right again, keep timestamps in UTC": "keep timestamps in UTC",
+            "not right again: read config from environment variables": "read config from environment variables",
+        }
+        js_results = self.run_dsh_ops(
+            [{"name": "extractCandidate", "args": [p]} for p in exact_cases]
+        )
+        for index, (prompt, expected) in enumerate(exact_cases.items()):
+            self.assertEqual(RR.extract_candidate_rule(prompt), expected, prompt)
+            self.assertEqual(js_results[index]["result"], expected, prompt)
+
+        ordinary_negations = [
+            "It is not right to leave it like that",
+            "This is not right",
+            "not right to merge without tests",
+        ]
+        for prompt in ordinary_negations:
+            self.assertFalse(RR._REWORK_SIGNAL_RE.search(RR._normalize_text(prompt)), prompt)
+            self.assertEqual(RR.extract_candidate_rule(prompt), "", prompt)
+
+        question = "Is it still not right to say 'you're wrong' in French?"
+        self.assertEqual(RR.extract_candidate_rule(question), "")
+        q_store = Path(self._temp.name) / "still-not-right-question.json"
+        _ctx, q_rules = self._py_hook_in_store(question, q_store)
+        self.assertEqual(q_rules, [])
+        self.assertFalse(q_store.exists())
+
+    def test_fix_then_completeness_keeps_all_rule_elements(self) -> None:
+        cases = {
+            "你改坏了，以后价格展示统一带 ¥ 符号并用千分位分隔符（如 ¥1,234.50）。": "以后价格展示统一带 ¥ 符号并用千分位分隔符(如 ¥1,234.50)",
+            "又错了，以后调试信息不要直接打印到 stdout，写到 logging 的 debug 级别。": "以后调试信息不要直接打印到 stdout; 写到 logging 的 debug 级别",
+            "还是不对，以后不要吞掉异常，要记录日志。": "以后不要吞掉异常; 要记录日志",
+            "还是不对，以后不要硬编码路径，路径从配置里读。": "以后不要硬编码路径; 路径从配置里读",
+            "That's wrong, never hardcode paths, read them from config.": "never hardcode paths; read them from config",
+        }
+        js_results = self.run_dsh_ops(
+            [{"name": "extractCandidate", "args": [p]} for p in cases]
+        )
+        for index, (prompt, expected) in enumerate(cases.items()):
+            self.assertEqual(RR.extract_candidate_rule(prompt), expected, prompt)
+            self.assertEqual(js_results[index]["result"], expected, prompt)
+
+        # Digit-grouping commas stay inside the clause; real clause boundaries still split.
+        split_texts = [t for t, _q in RR._split_prompt_clauses("还是不对，统一写成 1,234.50，保持两位小数")]
+        self.assertIn("统一写成 1,234.50", split_texts)
+        self.assertIn("保持两位小数", split_texts)
+        self.assertEqual(split_texts, ["还是不对", "统一写成 1,234.50", "保持两位小数"])
+
+    def test_fix_hook_approve_session_start_injects_complete_then(self) -> None:
+        cases = [
+            (
+                "你改坏了，以后价格展示统一带 ¥ 符号并用千分位分隔符（如 ¥1,234.50）。",
+                "展示价格时",
+                "以后价格展示统一带 ¥ 符号并用千分位分隔符(如 ¥1,234.50)",
+            ),
+            (
+                "又错了，以后调试信息不要直接打印到 stdout，写到 logging 的 debug 级别。",
+                "需要调试输出时",
+                "以后调试信息不要直接打印到 stdout; 写到 logging 的 debug 级别",
+            ),
+            (
+                "还是不对，以后不要吞掉异常，要记录日志。",
+                "处理异常时",
+                "以后不要吞掉异常; 要记录日志",
+            ),
+            (
+                "还是不对，以后不要硬编码路径，路径从配置里读。",
+                "需要文件路径时",
+                "以后不要硬编码路径; 路径从配置里读",
+            ),
+            (
+                "That's wrong, never hardcode paths, read them from config.",
+                "needing a file path",
+                "never hardcode paths; read them from config",
+            ),
+        ]
+        for index, (prompt, when, then) in enumerate(cases):
+            store = Path(self._temp.name) / f"full-then-store-{index}" / "rules.json"
+            with mock.patch.dict(os.environ, {"PRESSURE_REPAIR_RULES_FILE": str(store)}):
+                context, rules = self._py_hook_in_store(prompt, store)
+                self.assertIn("Candidate rule for user approval", context, prompt)
+                self.assertEqual(len(rules), 1, prompt)
+                rule_id = rules[0]["id"]
+                # Same approve call shape as the eval harness: --when only, then from hook.
+                code, out, err = self.run_main(
+                    ["approve", rule_id, "--when", when, "--project", str(self.project_a)],
+                )
+                self.assertEqual(code, 0, err)
+                approved = json.loads(out)["rule"]
+                self.assertEqual(approved["then"], then, prompt)
+                self.assertEqual(approved["when"], when, prompt)
+                code, out, err = self.run_main(
+                    ["hook-session-start"],
+                    stdin=json.dumps({"cwd": str(self.project_a)}),
+                )
+                self.assertEqual(code, 0, err)
+            injected = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn(f"- When {when}: {then}", injected, prompt)
+            self.assertIn("当前指令为准", injected, prompt)
+            inj_log = (store.parent / "injection.log").read_text(encoding="utf-8")
+            self.assertIn(rule_id, inj_log, prompt)
+
 if __name__ == "__main__":
     unittest.main()

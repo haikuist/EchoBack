@@ -183,7 +183,7 @@ _REWORK_SIGNAL_RE = re.compile(
     r"还是不对|又不对|又跑偏|跑偏了|又错了|你改坏了?|又改坏|重做|返工|重来|"
     r"根本没修|根本没改|不对(?=[，,])|(?<![写算看听搞弄])错了(?=[，,])|"
     r"答案有误|不正确(?=[，,])|你错了|你?搞错了?|你?弄错了?|你?理解错了?|搞反了|"
-    r"(?<![A-Za-z0-9_])(?:still wrong|wrong again|try again|do (?:it|that) again|"
+    r"(?<![A-Za-z0-9_])(?:still wrong|still not right|not right again|wrong again|try again|do (?:it|that) again|"
     r"redo|rework|you broke|didn['’]t fix|did not fix|not fixed|broken again|"
     r"fail(?:s|ed)? again|that['’]s not what|not what I|you misunderstood|"
     r"I meant|I wanted|change it to|incorrect|fix (?:it )?this|that['’]s wrong|"
@@ -195,12 +195,15 @@ _RULE_CUE_RE = re.compile(
     r"不要|不能|不准|不许|保留|保持|只修|只改|只调整|必须|应该|以后|下次|"
     r"别再|不要再|别改|别动|别把|别让|别用|别加|别删|避免|改成|换成|"
     r"恢复|还原|回退|撤销|我要的是|我是要|我想要|我希望|我喜欢|请用|改用|使用|"
+    r"写到|写入|(?<![需主重必])要(?!么|是|不)|从配置|从环境变量|"
     r"(?<![引费信通作日使不用])用(?!户|途|法|心|力|于|品|量)|"
     r"更好|更(?:简洁|短|清楚|清晰|简单|准确|稳定|安全)|互换|交换|对调|"
     r"(?<![A-Za-z0-9_])(?:do not|don['’]t|never|keep|preserve|only|must|should|"
     r"next time|from now on|avoid|stop|change (?:it )?to|change to|use|restore|"
     r"revert|undo|I want(?:ed)?|I need|I['’]d like|would like|make it|set it|"
-    r"prefer|better)(?![A-Za-z0-9_])",
+    r"prefer|better)(?![A-Za-z0-9_])|"
+    r"^(?:please\s+)?(?:store|read|write|save|load|round|wrap|group|format|convert)"
+    r"\b[^,;.!?]{1,80}?\s(?:in|from|with|into|as|to)\s",
     re.IGNORECASE,
 )
 _META_CLAUSE_RE = re.compile(
@@ -213,7 +216,7 @@ _REWORK_PREFIX_ZH_RE = re.compile(
     r"搞反了|你?搞错了?|你?弄错了?|你?理解错了?|不是这样|答案有误|不正确)[，,：:\s\-—–]*)"
 )
 _REWORK_PREFIX_EN_RE = re.compile(
-    r"^(?:(?:no(?=[\s,:;\-—–])|still wrong|wrong again|try again|do (?:it|that) again|"
+    r"^(?:(?:no(?=[\s,:;\-—–])|still wrong|still not right|not right again|wrong again|try again|do (?:it|that) again|"
     r"redo|rework|you broke(?: it)?|it broke|broken again|fail(?:s|ed)? again|"
     r"did(?:n['’]t| not) fix(?: it)?|"
     r"that['’]s not what(?: I)?(?: asked| meant| want)?|not what I(?: asked| meant| want)?|"
@@ -1551,7 +1554,8 @@ def _split_prompt_clauses(prompt: str) -> List[Tuple[str, bool]]:
         delimiter = parts[index + 1] if index + 1 < len(parts) else ""
         ends_question = "?" in delimiter or "？" in delimiter
         pieces: List[str] = []
-        for piece in re.split(r"[，,]+", chunk):
+        # Keep digit-grouping commas (e.g. 1,234.50) inside a single clause.
+        for piece in re.split(r"(?<!\d),|,(?!\d)", chunk):
             cleaned = piece.strip(" \t\r\n：:-\"'“”‘’—–")
             if cleaned:
                 pieces.append(cleaned)
