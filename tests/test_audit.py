@@ -546,7 +546,10 @@ class AuditRulesTests(unittest.TestCase):
 
     # --- Supersedes links -------------------------------------------------
 
-    def test_supersedes_all_link_hygiene_cases(self) -> None:
+    @mock.patch.object(RR.sys, "platform", "linux")
+    def test_supersedes_all_link_hygiene_cases(self, _platform=None) -> None:
+        # Explicit non-macOS context: this method asserts exact "none" and
+        # cross-project inapplicable_supersedes_target warnings (no macOS aliases).
         target_off = self.make_rule("rule-target-off", status="off")
         target_sugg = self.make_rule("rule-target-sugg", status="suggested")
         target_other_proj = self.make_rule("rule-target-b", project=self.project_b)
@@ -922,7 +925,9 @@ class AuditRulesTests(unittest.TestCase):
             and (rid is None or rid in f["rule_ids"])
         ]
 
-    def test_supersede_scope_relation_truth_table(self) -> None:
+    @mock.patch.object(RR.sys, "platform", "linux")
+    def test_supersede_scope_relation_truth_table(self, _platform=None) -> None:
+        # Non-macOS branch: distinct project_ids without aliases are exact "none".
         pid_a = RR.project_ids(str(self.project_a))[0]
         pid_b = RR.project_ids(str(self.project_b))[0]
         g = {"scope": "global", "project_id": pid_a}
@@ -941,13 +946,34 @@ class AuditRulesTests(unittest.TestCase):
             (pa, {"scope": "project", "project_id": ""}, "none"),
         ]
         for sup, target, expected in cases:
-            with self.subTest(sup=sup, target=target):
+            with self.subTest(platform="linux", sup=sup, target=target):
                 self.assertEqual(RR._supersede_scope_relation(sup, target), expected)
 
         # Helper ignores self-supersede even when a self link is present in map.
         target_rule = self.make_rule("rule-self-s", scope="global")
         links = {"rule-self-s": [target_rule]}
         self.assertFalse(RR._is_fully_superseded_on_rule(target_rule, links))
+
+        # Explicit macOS branch: unresolved distinct project_ids are "unknown",
+        # never misreported as proven "none"; blank pids remain "none" and
+        # known alias groups / global scopes remain deterministic.
+        with mock.patch.object(RR.sys, "platform", "darwin"):
+            mac_cases = [
+                (pa, pb, {}, "unknown"),
+                (pb, pa, {}, "unknown"),
+                (pa, pb, {pid_a: "g-one", pid_b: "g-two"}, "unknown"),
+                (pa, pb, {pid_a: "g-same", pid_b: "g-same"}, "full"),
+                (pa, pa, {}, "full"),
+                (g, pb, {}, "full"),
+                (pa, g, {}, "partial"),
+                ({"scope": "project", "project_id": ""}, pb, {}, "none"),
+                (pa, {"scope": "project", "project_id": ""}, {}, "none"),
+            ]
+            for sup, target, groups, expected in mac_cases:
+                with self.subTest(platform="darwin", sup=sup, target=target, groups=groups):
+                    self.assertEqual(
+                        RR._supersede_scope_relation(sup, target, groups), expected
+                    )
 
     def test_issue1_global_superseder_of_other_project_target_not_flagged(self) -> None:
         # Exact review case 1: global rule-G (origin A) supersedes project-B target.
@@ -978,7 +1004,10 @@ class AuditRulesTests(unittest.TestCase):
         self.seed_store([g1, g2])
         self.assertEqual(self._sup_findings(self.audit(show_all=True)), [])
 
-    def test_issue1_same_project_links_with_all_not_flagged_and_cross_still_flagged(self) -> None:
+    @mock.patch.object(RR.sys, "platform", "linux")
+    def test_issue1_same_project_links_with_all_not_flagged_and_cross_still_flagged(self, _platform=None) -> None:
+        # Explicit non-macOS context: asserts cross-project inapplicable warnings
+        # and --all cwd-independent findings for proven cross-project links.
         # Review case 2: B -> B same-project link must be valid from anywhere (including --all).
         s_b = self.make_rule("rule-B-old", project=self.project_b, supersedes="rule-B-target", last_triggered_at=DAY)
         t_b = self.make_rule("rule-B-target", project=self.project_b, last_triggered_at=DAY)
@@ -1209,6 +1238,45 @@ class AuditRulesTests(unittest.TestCase):
                     sup, dict(tgt, project_id="proj-other123"), {}
                 ),
                 "none",
+            )
+
+    def test_macos_unknown_audit_report_keeps_conservative_stale_without_warning(self) -> None:
+        mac_a = Path(self._temp.name) / "MacAlphaProj"
+        mac_b = Path(self._temp.name) / "MacBetaProj"
+        (mac_a / ".git").mkdir(parents=True)
+        (mac_b / ".git").mkdir(parents=True)
+        with mock.patch.object(RR.sys, "platform", "darwin"):
+            pid_a = RR.project_ids(str(mac_a))[0]
+            pid_b = RR.project_ids(str(mac_b))[0]
+            target = self.make_rule(
+                "rule-unres-target", project=mac_a, project_id=pid_a,
+                project_name=mac_a.name, hits=0, created_at=OLD_DAY, last_triggered_at=OLD_DAY,
+            )
+            superseder = self.make_rule(
+                "rule-unres-sup", project=mac_b, project_id=pid_b,
+                project_name=mac_b.name, supersedes="rule-unres-target", last_triggered_at=DAY,
+            )
+            self.seed_store([target, superseder])
+            for show_all in (False, True):
+                report = RR.audit_report(str(mac_a), show_all=show_all, now=NOW)
+                # Unknown cross-project hash pair: no inapplicable warning...
+                self.assertEqual(
+                    self.findings_by_code(report, "inapplicable_supersedes_target"), []
+                )
+                self.assertEqual(self._sup_findings(report), [])
+                # ...and never hide target's conservative stale / zero-hit findings.
+                codes = {f["code"] for f in report["findings"]}
+                self.assertIn("stale_active_rule", codes)
+                self.assertIn("never_triggered_active", codes)
+            # CLI --json path also stays exit 0 and matches under macOS platform semantics.
+            code, out, err = self.run_main([
+                "audit", "--project", str(mac_a), "--json", "--now", NOW,
+            ])
+            self.assertEqual(code, 0, err)
+            parsed = json.loads(out)
+            self.assertEqual(
+                [f for f in parsed["findings"] if f["code"] == "inapplicable_supersedes_target"],
+                [],
             )
 
     def test_alias_groups_deterministic_and_order_independent(self) -> None:
