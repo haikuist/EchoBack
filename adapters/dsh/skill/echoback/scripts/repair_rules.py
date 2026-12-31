@@ -4460,15 +4460,74 @@ def _audit_similarity_pair(
     return min(1.0, max(full_score, then_score))
 
 
+def _audit_project_alias_groups(
+    rules: List[Dict[str, Any]], allowed_project_ids: Any
+) -> Dict[str, str]:
+    """Map project_id -> canonical alias-group id using retrieval's identity rule.
+
+    Retrieval matches project rules via `_rule_applies_to_project(rule, allowed)`
+    where `allowed` comes from `_project_ids_for_root(root)` and includes macOS
+    legacy pre-casefold `project_id` aliases alongside the current casefold id.
+    Group all ids in `allowed_project_ids` (the current project context's
+    retrieval accepted-id set) into one equivalence class. Groups are
+    deterministic (lexicographically smallest id is the representative).
+    """
+    parent: Dict[str, str] = {}
+
+    def find(value: str) -> str:
+        parent.setdefault(value, value)
+        root = value
+        while parent[root] != root:
+            root = parent[root]
+        while parent[value] != root:
+            parent[value], value = root, parent[value]
+        return root
+
+    def union(left: str, right: str) -> None:
+        l_root, r_root = find(left), find(right)
+        if l_root == r_root:
+            return
+        if l_root < r_root:
+            parent[r_root] = l_root
+        else:
+            parent[l_root] = r_root
+
+    known_ids = set()
+    for rule in rules:
+        raw = rule.get("project_id")
+        if isinstance(raw, str) and _trim_source_whitespace(raw):
+            known_ids.add(_trim_source_whitespace(raw))
+    current_ids = sorted(
+        {
+            _trim_source_whitespace(value)
+            for value in allowed_project_ids
+            if isinstance(value, str) and _trim_source_whitespace(value)
+        }
+    )
+    known_ids.update(current_ids)
+    for pid in sorted(known_ids):
+        find(pid)
+    for other in current_ids[1:]:
+        union(current_ids[0], other)
+    return {pid: find(pid) for pid in sorted(known_ids)}
+
+
 def _supersede_scope_relation(
-    superseder: Dict[str, Any], target: Dict[str, Any]
+    superseder: Dict[str, Any],
+    target: Dict[str, Any],
+    alias_groups: Optional[Dict[str, str]] = None,
 ) -> str:
     """Relate an active superseder's project scope to an active target's scope.
 
-    Returns "full" when the superseder applies in every context where target
-    applies (so target is suppressed wherever target is active), "partial" when
-    target remains active outside superseder's scope, and "none" when they share
-    no applicable project context (target is never suppressed).
+    Uses the same project identity equivalence as retrieval (project_id in
+    _project_ids_for_root(root), which includes macOS legacy aliases) via
+    `alias_groups`. Returns:
+      "full"    - superseder applies in every context where target applies
+      "partial" - target remains active outside superseder's project scope
+      "none"    - provably no shared applicable project context
+      "unknown" - on macOS, distinct project_ids whose alias pair cannot be
+                  resolved from known roots (one-way hashes do not reveal the
+                  path); never treated as a proven warning or proven skip.
     """
     s_scope = _rule_scope(superseder)
     t_scope = _rule_scope(target)
@@ -4478,21 +4537,35 @@ def _supersede_scope_relation(
         return "full"
     if t_scope == "global":
         return "partial" if s_pid else "none"
-    if not s_pid or not t_pid or s_pid != t_pid:
+    if not s_pid or not t_pid:
         return "none"
-    return "full"
+    if s_pid == t_pid:
+        return "full"
+    groups = alias_groups or {}
+    s_group = groups.get(s_pid, s_pid)
+    t_group = groups.get(t_pid, t_pid)
+    if s_group == t_group:
+        return "full"
+    if sys.platform == "darwin":
+        # On macOS two distinct hashes may be legacy/current aliases of one
+        # case-mixed path (not present in the current project's alias set, e.g.
+        # during --all from another project). Never assert a false warning or
+        # hide stale rules on an unresolved hash pair.
+        return "unknown"
+    return "none"
 
 
 def _is_fully_superseded_on_rule(
     target: Dict[str, Any],
     supersede_links_by_target: Dict[str, List[Dict[str, Any]]],
+    alias_groups: Optional[Dict[str, str]] = None,
 ) -> bool:
     """True only if an 'on' superseder hides target wherever target applies."""
     target_id = target.get("id")
     for superseder in supersede_links_by_target.get(target_id, ()):
         if superseder["id"] == target_id:
             continue
-        if _supersede_scope_relation(superseder, target) == "full":
+        if _supersede_scope_relation(superseder, target, alias_groups) == "full":
             return True
     return False
 
@@ -4639,6 +4712,7 @@ def audit_report(
         sup_target = _rule_supersedes(candidate)
         if sup_target:
             supersede_links_by_target.setdefault(sup_target, []).append(candidate)
+    alias_groups = _audit_project_alias_groups(all_rules, allowed_project_ids)
     signatures: Dict[str, Tuple[Any, ...]] = {}
     for item in scoped_rules:
         signatures[item["id"]] = _constraint_signature(
@@ -4772,7 +4846,9 @@ def audit_report(
                         "review_supersedes",
                     )
                 else:
-                    relation = _supersede_scope_relation(item, target)
+                    relation = _supersede_scope_relation(
+                        item, target, alias_groups
+                    )
                     if relation == "none":
                         add_finding(
                             "inapplicable_supersedes_target",
@@ -4791,7 +4867,7 @@ def audit_report(
                         )
 
         fully_superseded = _is_fully_superseded_on_rule(
-            item, supersede_links_by_target
+            item, supersede_links_by_target, alias_groups
         )
         if status == "on" and not fully_superseded:
             always_note = (

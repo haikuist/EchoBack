@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from typing import Optional
 
 
@@ -71,6 +72,11 @@ def _load_repair_rules():
 
 
 RR = _load_repair_rules()
+
+
+def _normalize_newlines_bytes(payload: bytes) -> bytes:
+    """Normalize CRLF and lone CR to LF so comparisons ignore checkout EOL."""
+    return payload.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
 
 
 class AuditRulesTests(unittest.TestCase):
@@ -1077,6 +1083,146 @@ class AuditRulesTests(unittest.TestCase):
         stale_off_ids = {f["rule_ids"][0] for f in self.findings_by_code(rep_off, "stale_active_rule")}
         self.assertIn("rule-old-global", stale_off_ids)
 
+    # --- macOS legacy project_id alias equivalence (review2 issue A) -------
+
+    def _make_mac_pair(self, root: Path, sup_pid: str, tgt_pid: str) -> tuple[dict, dict]:
+        tgt = self.make_rule(
+            "rule-mac-target",
+            project=root,
+            created_at=OLD_DAY,
+            updated_at=OLD_DAY,
+            last_triggered_at=OLD_DAY,
+            hits=0,
+        )
+        tgt["project_id"] = tgt_pid
+        tgt["project_name"] = root.name
+        sup = self.make_rule(
+            "rule-mac-sup",
+            project=root,
+            created_at=DAY,
+            last_triggered_at=DAY,
+            hits=5,
+            supersedes="rule-mac-target",
+        )
+        sup["project_id"] = sup_pid
+        sup["project_name"] = root.name
+        return sup, tgt
+
+    def test_macos_mixed_legacy_current_ids_supersedes_match_retrieval(self) -> None:
+        mac_project = Path(self._temp.name) / "MacCaseProj"
+        (mac_project / ".git").mkdir(parents=True)
+        with mock.patch.object(RR.sys, "platform", "darwin"):
+            ids = RR.project_ids(str(mac_project))
+            self.assertEqual(len(ids), 2, "macOS mixed-case path must expose legacy alias id")
+            current_id, legacy_id = ids[0], ids[1]
+            self.assertNotEqual(current_id, legacy_id)
+
+            for label, sup_pid, tgt_pid in (
+                ("current superseder -> legacy target", current_id, legacy_id),
+                ("legacy superseder -> current target", legacy_id, current_id),
+            ):
+                with self.subTest(case=label):
+                    sup, tgt = self._make_mac_pair(mac_project, sup_pid, tgt_pid)
+                    self.seed_store([sup, tgt])
+                    store = json.loads(self.store_path.read_text(encoding="utf-8"))
+                    retrievable = [
+                        r["id"] for r in RR._active_retrievable_rules(
+                            store, set(RR.project_ids(str(mac_project))), set()
+                        )
+                    ]
+                    # Ground truth from real retrieval: target is superseded in this project.
+                    self.assertEqual(retrievable, ["rule-mac-sup"], label)
+
+                    for show_all in (False, True):
+                        report = RR.audit_report(
+                            str(mac_project), show_all=show_all, now=NOW
+                        )
+                        self.assertEqual(self._sup_findings(report), [], (label, show_all))
+                        codes = {f["code"] for f in report["findings"]}
+                        self.assertNotIn("inapplicable_supersedes_target", codes)
+                        self.assertNotIn("stale_active_rule", codes)
+                        self.assertNotIn("never_triggered_active", codes)
+
+            # Reverse ground-truth sanity: without superseder, legacy-id target is NOT stale-hidden
+            # and IS audited normally (retrieval still returns it).
+            sup, tgt = self._make_mac_pair(mac_project, current_id, legacy_id)
+            tgt_only = dict(tgt, supersedes=None)
+            tgt_only.pop("supersedes", None)
+            self.seed_store([tgt_only])
+            store = json.loads(self.store_path.read_text(encoding="utf-8"))
+            retrievable = [
+                r["id"] for r in RR._active_retrievable_rules(
+                    store, set(RR.project_ids(str(mac_project))), set()
+                )
+            ]
+            self.assertEqual(retrievable, ["rule-mac-target"])
+            solo_report = RR.audit_report(str(mac_project), now=NOW)
+            solo_codes = {f["code"] for f in solo_report["findings"]}
+            self.assertIn("stale_active_rule", solo_codes)
+            self.assertIn("never_triggered_active", solo_codes)
+
+    def test_macos_unresolved_hash_pairs_do_not_false_warn_or_hide_stale(self) -> None:
+        mac_project = Path(self._temp.name) / "MacCaseProj"
+        mac_other = Path(self._temp.name) / "OtherMacProj"
+        (mac_project / ".git").mkdir(parents=True)
+        (mac_other / ".git").mkdir(parents=True)
+
+        with mock.patch.object(RR.sys, "platform", "darwin"):
+            mac_ids = RR.project_ids(str(mac_project))
+            current_id, legacy_id = mac_ids[0], mac_ids[1]
+            sup, tgt = self._make_mac_pair(mac_project, current_id, legacy_id)
+            self.seed_store([sup, tgt])
+
+            # --all from a DIFFERENT project A: B's legacy/current pair is not in A's alias set.
+            # inapplicable_supersedes_target false warning must still never be emitted.
+            from_a_all = RR.audit_report(str(self.project_a), show_all=True, now=NOW)
+            self.assertEqual(
+                self.findings_by_code(from_a_all, "inapplicable_supersedes_target"), []
+            )
+
+            # Resolved alias pair maps to "full".
+            pair_rel = RR._supersede_scope_relation(
+                sup, tgt, RR._audit_project_alias_groups([sup, tgt], RR.project_ids(str(mac_project)))
+            )
+            self.assertEqual(pair_rel, "full")
+
+            # Two distinct project_ids on macOS with no known alias group:
+            # relation is "unknown" -> never a proven warning, never hides active stale rules.
+            other_ids = RR.project_ids(str(mac_other))
+            s_other = dict(sup, id="rule-other-sup", project_id=current_id, supersedes="rule-mac-other-target")
+            t_other = dict(tgt, id="rule-mac-other-target", project_id=other_ids[0])
+            groups = RR._audit_project_alias_groups(
+                [s_other, t_other], RR.project_ids(str(mac_project))
+            )
+            rel_unknown = RR._supersede_scope_relation(s_other, t_other, groups)
+            self.assertEqual(rel_unknown, "unknown")
+            links = {"rule-mac-other-target": [s_other]}
+            self.assertFalse(
+                RR._is_fully_superseded_on_rule(t_other, links, groups),
+                "unknown scope relation must never hide stale/zero-hit findings",
+            )
+
+        # Non-macOS platforms have no legacy alias sets: distinct ids are exact "none".
+        with mock.patch.object(RR.sys, "platform", "linux"):
+            self.assertEqual(
+                RR._supersede_scope_relation(
+                    sup, dict(tgt, project_id="proj-other123"), {}
+                ),
+                "none",
+            )
+
+    def test_alias_groups_deterministic_and_order_independent(self) -> None:
+        r1 = self.make_rule("rule-g1", project_id="proj-bbbb", scope="project")
+        r2 = self.make_rule("rule-g2", project_id="proj-aaaa", scope="project")
+        r3 = self.make_rule("rule-g3", project_id="proj-cccc", scope="project")
+        allowed = {"proj-aaaa", "proj-bbbb"}
+        g1 = RR._audit_project_alias_groups([r1, r2, r3], allowed)
+        g2 = RR._audit_project_alias_groups([r3, r2, r1], set(reversed(list(allowed))))
+        self.assertEqual(g1, g2)
+        self.assertEqual(g1["proj-aaaa"], g1["proj-bbbb"])
+        self.assertEqual(g1["proj-aaaa"], "proj-aaaa")  # deterministic smallest representative
+        self.assertEqual(g1["proj-cccc"], "proj-cccc")
+
     def test_product_invariants_schema_budget_and_stdlib_only(self) -> None:
         self.assertEqual(RR.STORE_VERSION, 1)
         self.assertEqual(RR.MAX_RESIDENT_RULES, 2)
@@ -1446,18 +1592,43 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
             # Must hold for HEAD tree (catches commits on feature branch),
             # index/worktree (catches uncommitted changes).
             self.assertEqual(self._git_blob_sha("HEAD", rel), base_blob, f"HEAD:{rel}")
-            worktree_sha = subprocess.run(
-                ["git", "hash-object", rel],
-                cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
-                check=True, timeout=30,
-            ).stdout.strip()
-            self.assertEqual(worktree_sha, base_blob, f"worktree:{rel}")
+            # Worktree comparison must not depend on checkout EOL or git clean-filter
+            # config/version (CRLF worktree vs LF git blob). Compare normalized bytes.
+            baseline_bytes = subprocess.run(
+                ["git", "show", f"{BASELINE_COMMIT}:{rel}"],
+                cwd=str(REPO_ROOT), capture_output=True, check=True, timeout=30,
+            ).stdout
+            worktree_bytes = (REPO_ROOT / rel).read_bytes()
+            self.assertEqual(
+                _normalize_newlines_bytes(worktree_bytes),
+                _normalize_newlines_bytes(baseline_bytes),
+                f"worktree:{rel}",
+            )
             index_out = subprocess.run(
                 ["git", "ls-files", "-s", "--", rel],
                 cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
                 check=True, timeout=30,
             ).stdout.split()
             self.assertEqual(index_out[1], base_blob, f"index:{rel}")
+
+    def test_newline_normalization_handles_crlf_cr_and_lf_worktrees(self) -> None:
+        lf = b"{\n  \"version\": \"0.8.5\",\n  \"items\": [\n    1\n  ]\n}\n"
+        crlf = lf.replace(b"\n", b"\r\n")
+        cr_only = lf.replace(b"\n", b"\r")
+        mixed = b"a\r\nb\rc\nd\r\ne"
+        self.assertEqual(_normalize_newlines_bytes(lf), lf)
+        self.assertEqual(_normalize_newlines_bytes(crlf), lf)
+        self.assertEqual(_normalize_newlines_bytes(cr_only), lf)
+        self.assertEqual(_normalize_newlines_bytes(mixed), b"a\nb\nc\nd\ne")
+        # Content comparison in worktree baseline check uses the same normalization.
+        for candidate in (lf, crlf, cr_only):
+            self.assertEqual(
+                _normalize_newlines_bytes(candidate), _normalize_newlines_bytes(lf)
+            )
+        self.assertNotEqual(
+            _normalize_newlines_bytes(lf + b"changed\n"),
+            _normalize_newlines_bytes(crlf),
+        )
 
 
 if __name__ == "__main__":
