@@ -11,10 +11,10 @@
 ## [Unreleased]
 
 ### Added
-- 新增只读规则卫生审计命令 `audit`（`repair_rules.py`，四份 helper 副本同步）：确定性本地检查包括 `suggested` 候选超期未处理与 5 槽队列压力、长期零命中或超期未触发的 `on` 规则（缺失 `last_triggered_at` 不算 stale；跳过已被其它 `on` 规则取代的规则；`always` 规则仅报 `info` 并附红线提醒）、基于约束签名一致的完全/近似重复、断链/自我/非激活/跨项目/部分作用域 `supersedes`、空 `when`、旧记录/非法 scope 与可选元数据、归一化重复标签与重复/`./` 前缀 `file_globs`、规则总数规模复核。默认输出人类可读文本，`--json` 供脚本使用；建议动作仅为符号标签，不含规则正文或可执行写命令；严格零写入（不建库、不加锁、不写日志、不触发旧库迁移）；有 finding 仍退出 0（仅规则库损坏或参数非法时非 0）；固定 `--now` 时输出逐字节稳定。规则库 schema `version: 1` 与 2 常驻 + 3 动态预算不变。
+- 新增只读规则卫生审计命令 `audit`（`repair_rules.py`，四份 helper 副本同步）：确定性本地检查包括 `suggested` 候选超期未处理与 5 槽队列压力、长期零命中或超期未触发的 `on` 规则（缺失 `last_triggered_at` 不算 stale；非法 `hits`/`last_triggered_at` 只报 `invalid_metadata` 绝不用于推断零命中或“无近期触发”；仅在取代者的 `on` 作用域覆盖目标生效的全部项目上下文时跳过目标的 stale/零命中检查；`always` 规则仅报 `info` 并附红线提醒）、基于约束签名一致的完全/近似重复、断链/自我/非激活/无共同生效项目作用域/部分作用域 `supersedes`（按作用域覆盖判断而非当前审计项目，因此全局取代者指向其它项目目标、`--all` 同项目链接不误报，跨项目无关取代与仍生效规则的 stale 不漏报）、空 `when`、旧记录/非法 scope 与可选元数据、归一化重复标签与重复/`./` 前缀 `file_globs`、规则总数规模复核。默认输出人类可读文本，`--json` 供脚本使用；建议动作仅为符号标签，不含规则正文或可执行写命令；严格零写入（不建库、不加锁、不写日志、不触发旧库迁移）；有 finding 仍退出 0（仅规则库损坏或参数非法时非 0）；固定 `--now` 时输出逐字节稳定。规则库 schema `version: 1` 与 2 常驻 + 3 动态预算不变。
 
 ### Changed
-- Skill 层新增显式规则复盘（`reflect`）候选工作流：仅用户显式要求（如“复盘一下可复用规则”/`reflect EchoBack`）时进入，不自动、不走 hook；只读当前对话上下文并用 `list` 去重，最多提出 3 条通过耐久性测试的 `When`/`Then` 草案及作用域/元数据建议，批准前零持久化，批准后仅调用已有 `add` 或 `approve <id>`。同步更新 `SKILL.md` description 与四份 `SKILL.md` 核心段；不新增 hook、模型调用或 schema 字段。
+- Skill 层新增显式规则复盘（`reflect`）候选工作流：仅用户显式要求（如“复盘一下可复用规则”/`reflect EchoBack`）时进入，不自动、不走 hook；只读当前对话上下文并通过 `python "$RULES"`（`$RULES` 为 skill 目录内 helper 绝对路径，不用项目相对裸路径）运行 `list` 去重，最多提出 3 条通过耐久性测试的 `When`/`Then` 改写草案（不存逐字引语或 transcript 原文），展示作用域、明确的 `always`（默认 `false`）与元数据建议，批准前零持久化，批准后仅调用已有 `add` 或 `approve <id>`（仅展示 `always: true` 且经确认才传 `--always`）。同步更新 `SKILL.md` description 与四份 `SKILL.md` 核心段；不新增 hook、模型调用或 schema 字段。
 - 在 `SKILL.md`、中英文 README 与 1.0 契约中统一加入结构优先路由门，覆盖显式 reflect、候选批准与 `audit` 复核：机械规则优先交给具体的测试、lint/类型检查、schema、配置、hook、生成器或运行时断言（指明文件/命令/检查落点）；四级分流（偶发 → 不记；机械 → 结构；系统性 → 文档/架构；反复判断型偏好 → EchoBack 规则）；fallback 规则须在批准时说明原因，绝不自动修改项目配置或确定性拦截真实用户偏好。
 
 - 由 Pressure Repair 更名为 **EchoBack**：你的纠正会在关键时刻回响回来。仓库、skill 与 DSH bundle（`dsh-echoback`）同步更名，旧链接自动跳转。

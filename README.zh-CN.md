@@ -288,9 +288,9 @@ $RULES = "C:\absolute\path\to\skills\echoback\scripts\repair_rules.py"
 | 方面 | Finding 代码 | 说明 |
 | --- | --- | --- |
 | 候选积压与队列压力 | `candidate_queue_full`、`candidate_queue_near_limit`、`stale_candidate` | 当前项目可用 `suggested` 队列达到 5/5（`warning`）或 4/5（`info`）；自 `created_at` 起未处理天数 >= `--candidate-days`（默认 7） |
-| 疑似低效已批准规则 | `never_triggered_active`、`stale_active_rule` | `hits == 0` 且无近期触发（`--zero-hits-days`，默认等于 `--stale-days` = 90），或 `last_triggered_at` 距参考时间 >= `--stale-days`。缺失/null 的 `last_triggered_at` 不算 stale；被其它 `on` 规则取代而处于 shadow 状态的 `on` 规则跳过；`always` 红线只给带提醒的 `info` |
+| 疑似低效已批准规则 | `never_triggered_active`、`stale_active_rule` | `hits == 0` 且无近期触发（`--zero-hits-days`，默认等于 `--stale-days` = 90），或 `last_triggered_at` 距参考时间 >= `--stale-days`。缺失/null 的 `last_triggered_at` 不算 stale；非法 `hits`/`last_triggered_at` 只报 `invalid_metadata`，绝不拿来推断零命中、超期或“无近期触发”；一条 `on` 规则只有在**它生效的所有项目上下文**里都被另一条 `on` 规则取代（supersede）时才跳过 stale/零命中检查（部分取代绝不跳过）；`always` 红线只给带提醒的 `info` |
 | 重复 | `duplicate_rules`、`near_duplicate_rules` | 归一化 `when`/`then` 完全相同，或 `rule_similarity` >= `--similarity`（默认 0.85）/满足 `_same_rule_kind`，且 `_constraint_signature` 相同（否定词/数量/名称/方向签名避免把相反规则误判为重复）。只比较 `on` 与 `suggested`；只给合并建议，绝不自动合并 |
-| `supersedes` 链接 | `broken_supersedes`、`self_supersedes`、`inactive_supersedes_target`、`inapplicable_supersedes_target`、`partial_supersedes_scope` | 目标不存在/已删除、自我取代、目标是 `off`/`suggested`/`dismissed`、目标属于其它项目、项目级规则只能部分压制 `global` 目标 |
+| `supersedes` 链接 | `broken_supersedes`、`self_supersedes`、`inactive_supersedes_target`、`inapplicable_supersedes_target`、`partial_supersedes_scope` | 目标不存在/已删除、自我取代、目标是 `off`/`suggested`/`dismissed`、与 `on` 目标没有任何共同生效项目作用域（`inapplicable_supersedes_target`，例如不同项目的两条 `project` 规则——而 `global` 取代者指向其它项目目标、或 `--all` 下同项目 B→B 链接都是有效链接，**不报**）、项目级规则只能部分压制 `global` 目标（`partial_supersedes_scope`） |
 | 结构与作用域卫生 | `missing_when`、`legacy_implicit_scope`、`scope_project_mismatch`、`invalid_metadata` | `when` 为空（已批准规则 `warning`，`suggested` 为 `info`）、旧记录缺 `scope` 字段（读取按 `project` 兼容但绝不回写）、`project` 规则 `project_id`/`project_name` 为空（`project_id` 为空的孤儿规则不匹配任何项目，不加 `--all` 也纳入审计）、可选元数据非法（时间戳无法解析、列表类型错误、负数计数等） |
 | 标签、glob 与规模 | `duplicate_tags`、`duplicate_file_globs`、`unmatchable_file_glob`、`rule_count_high` | 归一化后重复/同义词标签、斜杠归一化后重复的 glob、以 `./` 开头无法命中归一化相对路径的 glob、审计规则数 > `--max-rules`（默认 50，最小 1） |
 
@@ -302,9 +302,9 @@ $RULES = "C:\absolute\path\to\skills\echoback\scripts\repair_rules.py"
 
 这两项工作流只存在于 `SKILL.md` 层：**不加新 hook、不跑后台任务、不起子代理、不新增模型调用、不加新的写库 CLI、不改 schema**，只使用当前用户请求所在轮次和已有的 `list`/`add`/`approve`/`dismiss` 命令。
 
-- **显式 `reflect` 候选工作流（仅用户显式触发）：**只有用户明确说“复盘一下可复用规则”或“reflect EchoBack”等才进入；绝不在会话结束自动运行、不由 hook 触发。只读当前会话上下文并运行 `list` 去重（不读其它会话文件或 transcript，不扫描宿主历史目录，不把原文写入规则或落盘）。候选来源仅限本次会话的明确用户偏好、用户确认的决策及其理由、用户认可的可复用代码库/工具注意点；跳过琐事、一次性修正、已被覆盖项，以及用户未要求复活的 `off`/`dismissed`/已删除匹配规则。
-- **耐久性测试与上限：**每条草案须通过耐久性测试（“另一个任务也会用到吗”），一次最多提出 **3 条**（0 条也可以，不凑数），并展示非空 `when`、`then`、建议 `scope`（默认 `project`）、可选 `--tag`/`--file-glob`/`--supersedes`、匹配的已有 `suggested` id（若有）以及结构优先路由结论。
-- **批准门（保持严格）：**所有草案放在一次汇总里交用户明确决定。**批准前零持久化**——未批准的草案只留在对话里，绝不写入 `rules.json` 或项目配置。用户批准后才且只对被批准项调用已有命令：新规则用 `add`（生成 `on`，因此必须批准后执行），已有 `suggested` 候选用 `approve <id>`（`when` 为空时用 `approve --when ...` 补全）。未被用户选中的 `suggested` 候选绝不擅自批准或忽略。用户当前指令仍永远优先于已存规则。
+- **显式 `reflect` 候选工作流（仅用户显式触发）：**只有用户明确说“复盘一下可复用规则”或“reflect EchoBack”等才进入；绝不在会话结束自动运行、不由 hook 触发。只读当前会话上下文，并通过 skill 目录内 helper 的绝对路径运行 `list` 去重（先设 `RULES="/absolute/path/to/skills/echoback/scripts/repair_rules.py"`，在项目根执行 `python "$RULES" list --project .`，绝不从普通项目根直接跑相对路径 `scripts/repair_rules.py`；不读其它会话文件或 transcript，不扫描宿主历史目录，不把 transcript 原文或任何逐字引语写入规则或落盘，只写提炼改写后的 `when`/`then`）。候选来源仅限本次会话的明确用户偏好、用户确认的决策及其理由、用户认可的可复用代码库/工具注意点；跳过琐事、一次性修正、已被覆盖项，以及用户未要求复活的 `off`/`dismissed`/已删除匹配规则。
+- **耐久性测试与上限：**每条草案须通过耐久性测试（“另一个任务也会用到吗”），一次最多提出 **3 条**（0 条也可以，不凑数），并展示非空 `when`、`then`、建议 `scope`（默认 `project`）、明确的 `always` 值（默认 `false`）、可选 `--tag`/`--file-glob`/`--supersedes`、匹配的已有 `suggested` id（若有）以及结构优先路由结论。
+- **批准门（保持严格）：**所有草案放在一次汇总里交用户明确决定。**批准前零持久化**——未批准的草案只留在对话里，绝不写入 `rules.json` 或项目配置。用户批准后才且只对被批准项通过 `python "$RULES"` 调用已有命令：新规则用 `add`（生成 `on`，因此必须批准后执行），已有 `suggested` 候选用 `approve <id>`（`when` 为空时用 `approve --when ...` 补全）。只有草案中明确展示了 `always: true` 且用户确认时才传 `--always`（`add` 或 `approve` 皆同）。未被用户选中的 `suggested` 候选绝不擅自批准或忽略。用户当前指令仍永远优先于已存规则。
 - **结构优先路由门（统一用于 reflect、候选批准和 audit 复核）：**在把一条经验写成规则前，先问：能否由**测试、lint/类型检查、schema、配置、hook、生成器或运行时断言**更可靠地强制？若能，先给出具体落点（文件/命令/检查）并优先走结构改造，不要把同一内容同时写进 EchoBack；**绝不**自动改项目配置或安装 lint。四级分流：
   - 偶发/一次性事件 → 不记；
   - 机械规则 → 测试 / lint / 类型检查 / schema / 配置 / hook / 生成器 / 运行时断言；

@@ -20,6 +20,9 @@ from typing import Optional
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+# Pinned main baseline at branch creation. Never use mutable HEAD here: committing
+# forbidden changes onto the feature branch must NOT make "unmodified" pass.
+BASELINE_COMMIT = "6cc6572809981a0146ef12a8a1372fc9fa73413a"
 SCRIPT_PATH = REPO_ROOT / "skills" / "echoback" / "scripts" / "repair_rules.py"
 HELPER_COPIES = (
     "skills/echoback/scripts/repair_rules.py",
@@ -620,8 +623,8 @@ class AuditRulesTests(unittest.TestCase):
             self.make_rule("rule-m2", tags=["ok", "  "], last_triggered_at=DAY),
             self.make_rule("rule-m3", file_globs=[123], last_triggered_at=DAY),
             self.make_rule("rule-m4", supersedes="   ", last_triggered_at=DAY),
-            self.make_rule("rule-m5", last_triggered_at="yesterday", hits=5),
-            self.make_rule("rule-m6", last_triggered_at="", hits=5),
+            self.make_rule("rule-m5", last_triggered_at="yesterday", hits=0, created_at=OLD_DAY),
+            self.make_rule("rule-m6", last_triggered_at="", hits=0, created_at=OLD_DAY),
             self.make_rule("rule-m7", created_at="bad-date", last_triggered_at=DAY),
             self.make_rule("rule-m8", hits=-1, last_triggered_at=DAY),
             self.make_rule("rule-m9", reinforce_count=True, last_triggered_at=DAY),
@@ -640,9 +643,56 @@ class AuditRulesTests(unittest.TestCase):
         multi = next(f for f in meta if f["rule_ids"] == ["rule-mmulti"])
         self.assertIn("tags is not a list", multi["message"])
         self.assertIn("hits", multi["message"])
-        # Unparseable last_triggered_at is reported as invalid metadata, not stale.
-        stale_ids = {f["rule_ids"][0] for f in self.findings_by_code(report, "stale_active_rule")}
-        self.assertNotIn("rule-m5", stale_ids)
+        # Unparseable last_triggered_at must never be turned into "stale" or "no recent trigger".
+        codes_for = lambda rid: {f["code"] for f in report["findings"] if rid in f["rule_ids"]}
+        self.assertEqual(codes_for("rule-m5"), {"invalid_metadata"})
+        self.assertEqual(codes_for("rule-m6"), {"invalid_metadata"})
+        # hits=-1 is NOT 0 hits, so zero-hit finding must not be emitted.
+        self.assertEqual(codes_for("rule-m8"), {"invalid_metadata"})
+
+    def test_invalid_metadata_never_drives_zero_hit_or_stale_inference(self) -> None:
+        rules = []
+        # Rules 0..6 have invalid hits and valid recent last_triggered_at (only invalid_metadata expected).
+        invalid_hits_cases = [
+            ("rule-h0", -1),
+            ("rule-h1", "-1"),
+            ("rule-h2", True),
+            ("rule-h3", "abc"),
+            ("rule-h4", -1.5),
+            ("rule-h5", None),
+            ("rule-h6", []),
+        ]
+        for rid, value in invalid_hits_cases:
+            rules.append(self.make_rule(rid, hits=value, last_triggered_at=DAY, created_at=OLD_DAY))
+        # Invalid hits with old valid last_triggered_at: stale from valid timestamp is fine, zero-hit is not.
+        rules.append(self.make_rule("rule-h-old", hits="-1", last_triggered_at=OLD_DAY, created_at=OLD_DAY))
+        # Invalid last_triggered_at with hits=0: neither stale nor zero-hit may be emitted.
+        for idx, value in enumerate(("yesterday", "2026-13-40T99:99:99Z", "", 12345, ["2026-01-01"])):
+            rules.append(self.make_rule(f"rule-l{idx}", last_triggered_at=value, hits=0, created_at=OLD_DAY))
+        # Invalid created_at with hits=0: zero-hit must not be emitted.
+        rules.append(self.make_rule("rule-c-bad", created_at="unknown", hits=0))
+        # Healthy control with genuinely zero hits and old age: both fire.
+        rules.append(self.make_rule("rule-ok-zero", hits=0, created_at=OLD_DAY, last_triggered_at=OLD_DAY))
+        self.seed_store(rules)
+
+        report = self.audit()
+        tracked_codes = {"invalid_metadata", "never_triggered_active", "stale_active_rule"}
+        codes_for = lambda rid: {
+            f["code"] for f in report["findings"]
+            if rid in f["rule_ids"] and f["code"] in tracked_codes
+        }
+        for rid, _ in invalid_hits_cases:
+            self.assertIn("invalid_metadata", codes_for(rid), rid)
+            self.assertNotIn("never_triggered_active", codes_for(rid), rid)
+            self.assertNotIn("stale_active_rule", codes_for(rid), rid)
+        self.assertIn("invalid_metadata", codes_for("rule-h-old"))
+        self.assertNotIn("never_triggered_active", codes_for("rule-h-old"))
+        self.assertIn("stale_active_rule", codes_for("rule-h-old"))
+        for idx in range(5):
+            self.assertEqual(codes_for(f"rule-l{idx}"), {"invalid_metadata"})
+        self.assertEqual(codes_for("rule-c-bad"), {"invalid_metadata"})
+        self.assertIn("never_triggered_active", codes_for("rule-ok-zero"))
+        self.assertIn("stale_active_rule", codes_for("rule-ok-zero"))
 
     def test_duplicate_tags_globs_and_unmatchable_glob_behavior(self) -> None:
         tag_rule = self.make_rule("rule-tags", tags=["Test", "test", "tests"], last_triggered_at=DAY)
@@ -685,14 +735,40 @@ class AuditRulesTests(unittest.TestCase):
         secret_when = "SECRET_WHEN_MARKER_9f8e do not leak me"
         secret_then = "SECRET_THEN_MARKER_7c6b password=abc123 token"
         secret_tag = "SECRET_TAG_MARKER_55aa"
-        r1 = self.make_rule("rule-sec-a", when=secret_when, then=secret_then, tags=[secret_tag, secret_tag.upper()], supersedes="rule-gone", created_at=OLD_DAY, last_triggered_at=OLD_DAY, hits=0)
-        r2 = self.make_rule("rule-sec-b", when=secret_when, then=secret_then, tags=[secret_tag, secret_tag.lower()])
-        self.seed_store([r1, r2])
+        secret_glob = "SECRET_GLOB_MARKER_44d0"
+        secret_dot_glob = "./SECRET_DOT_GLOB_MARKER_88b3/*.py"
+        secret_missing_target = "SECRET_MISSING_TARGET_ID_66cc"
+        r1 = self.make_rule(
+            "rule-sec-a", when=secret_when, then=secret_then,
+            tags=[secret_tag, secret_tag.upper()],
+            file_globs=[secret_dot_glob, secret_dot_glob, secret_glob],
+            supersedes="rule-gone", created_at=OLD_DAY, last_triggered_at=OLD_DAY, hits=0,
+        )
+        r2 = self.make_rule(
+            "rule-sec-b", when=secret_when, then=secret_then,
+            tags=[secret_tag, secret_tag.lower()], file_globs=[secret_glob],
+        )
+        r3 = self.make_rule("rule-sec-c", supersedes=secret_missing_target, last_triggered_at=DAY)
+        self.seed_store([r1, r2, r3])
 
-        report = self.audit()
+        report = self.audit(show_all=True)
+        # Make sure the sensitive-bearing branches actually fired (non-vacuous test).
+        fired_codes = {f["code"] for f in report["findings"]}
+        for expected_code in (
+            "duplicate_tags", "duplicate_file_globs", "unmatchable_file_glob",
+            "broken_supersedes", "duplicate_rules", "never_triggered_active",
+            "stale_active_rule",
+        ):
+            self.assertIn(expected_code, fired_codes, expected_code)
+
+        secrets = (
+            secret_when, secret_then, secret_tag, secret_tag.upper(), secret_tag.lower(),
+            secret_glob, secret_dot_glob, "SECRET_DOT_GLOB_MARKER_88b3",
+            secret_missing_target, "SECRET_MISSING_TARGET_ID_66cc",
+        )
         serialized_json = json.dumps(report, ensure_ascii=False)
         human_text = RR.format_audit_report(report)
-        for secret in (secret_when, secret_then, secret_tag, secret_tag.upper(), secret_tag.lower()):
+        for secret in secrets:
             self.assertNotIn(secret, serialized_json)
             self.assertNotIn(secret, human_text)
 
@@ -702,12 +778,13 @@ class AuditRulesTests(unittest.TestCase):
             self.assertEqual(f["rule_ids"], sorted(set(f["rule_ids"])))
             self.assertIn(f["suggested_action"], EXPECTED_SYMBOLIC_ACTIONS)
 
-        code, human_out, err = self.run_main(["audit", "--project", str(self.project_a), "--now", NOW])
-        self.assertEqual(code, 0, err)
-        self.assertNotIn(secret_then, human_out)
-        code, json_out, err = self.run_main(["audit", "--project", str(self.project_a), "--json", "--now", NOW])
-        self.assertEqual(code, 0, err)
-        self.assertNotIn(secret_then, json_out)
+        for extra in ([], ["--json"]):
+            code, out, err = self.run_main(["audit", "--project", str(self.project_a), "--all", "--now", NOW, *extra])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(err, "")
+            for secret in secrets:
+                self.assertNotIn(secret, out)
+                self.assertNotIn(secret, err)
 
     def test_determinism_byte_stability_and_order_independence(self) -> None:
         rules = [
@@ -824,6 +901,182 @@ class AuditRulesTests(unittest.TestCase):
 
     # --- Product invariants & static safety checks ------------------------
 
+    # --- Supersedes scope semantics (DSH review issues 1 & 2) ---------------
+
+    def _retrievable_ids_for(self, root: Path) -> list[str]:
+        store = json.loads(self.store_path.read_text(encoding="utf-8"))
+        allowed = set(RR._project_ids_for_root(root))
+        return [r["id"] for r in RR._active_retrievable_rules(store, allowed, set())]
+
+    @staticmethod
+    def _sup_findings(report: dict, rid: Optional[str] = None) -> list[dict]:
+        return [
+            f for f in report["findings"]
+            if f["suggested_action"] == "review_supersedes"
+            and (rid is None or rid in f["rule_ids"])
+        ]
+
+    def test_supersede_scope_relation_truth_table(self) -> None:
+        pid_a = RR.project_ids(str(self.project_a))[0]
+        pid_b = RR.project_ids(str(self.project_b))[0]
+        g = {"scope": "global", "project_id": pid_a}
+        pa = {"scope": "project", "project_id": pid_a}
+        pb = {"scope": "project", "project_id": pid_b}
+        cases = [
+            (g, g, "full"),
+            (g, pa, "full"),
+            (g, pb, "full"),   # global superseder covers target wherever target applies
+            (pa, g, "partial"),
+            (pa, pa, "full"),
+            (pa, pb, "none"),
+            (pb, pa, "none"),
+            ({"scope": "project", "project_id": ""}, pb, "none"),
+            ({"scope": "project", "project_id": ""}, g, "none"),
+            (pa, {"scope": "project", "project_id": ""}, "none"),
+        ]
+        for sup, target, expected in cases:
+            with self.subTest(sup=sup, target=target):
+                self.assertEqual(RR._supersede_scope_relation(sup, target), expected)
+
+        # Helper ignores self-supersede even when a self link is present in map.
+        target_rule = self.make_rule("rule-self-s", scope="global")
+        links = {"rule-self-s": [target_rule]}
+        self.assertFalse(RR._is_fully_superseded_on_rule(target_rule, links))
+
+    def test_issue1_global_superseder_of_other_project_target_not_flagged(self) -> None:
+        # Exact review case 1: global rule-G (origin A) supersedes project-B target.
+        g = self.make_rule(
+            "rule-G", scope="global", project=self.project_a,
+            supersedes="rule-B-target", last_triggered_at=DAY,
+        )
+        t = self.make_rule("rule-B-target", project=self.project_b, last_triggered_at=DAY)
+        self.seed_store([g, t])
+
+        # Precondition: in B, target really is suppressed by global rule-G.
+        self.assertEqual(self._retrievable_ids_for(self.project_b), ["rule-G"])
+
+        for root, show_all in (
+            (self.project_a, False),
+            (self.project_b, False),
+            (self.project_a, True),
+            (self.project_b, True),
+        ):
+            with self.subTest(root=root.name, show_all=show_all):
+                report = RR.audit_report(str(root), show_all=show_all, now=NOW)
+                self.assertEqual(self._sup_findings(report), [])
+                self.assertEqual(self.findings_by_code(report, "inapplicable_supersedes_target"), [])
+
+        # Also global -> global supersedes is effective and not flagged.
+        g2 = self.make_rule("rule-G2", scope="global", last_triggered_at=DAY)
+        g1 = self.make_rule("rule-G1", scope="global", supersedes="rule-G2", last_triggered_at=DAY)
+        self.seed_store([g1, g2])
+        self.assertEqual(self._sup_findings(self.audit(show_all=True)), [])
+
+    def test_issue1_same_project_links_with_all_not_flagged_and_cross_still_flagged(self) -> None:
+        # Review case 2: B -> B same-project link must be valid from anywhere (including --all).
+        s_b = self.make_rule("rule-B-old", project=self.project_b, supersedes="rule-B-target", last_triggered_at=DAY)
+        t_b = self.make_rule("rule-B-target", project=self.project_b, last_triggered_at=DAY)
+        self.seed_store([s_b, t_b])
+        self.assertNotIn("rule-B-target", self._retrievable_ids_for(self.project_b))
+
+        self.assertEqual(self._sup_findings(self.audit(show_all=True)), [])
+        self.assertEqual(self._sup_findings(RR.audit_report(str(self.project_b), now=NOW)), [])
+        self.assertEqual(self._sup_findings(self.audit(show_all=False)), [])
+
+        # Genuine cross-project project->project supersede: B superseder -> A target.
+        t_a = self.make_rule("rule-A-target", project=self.project_a, last_triggered_at=DAY)
+        s_b_cross = self.make_rule("rule-B-cross", project=self.project_b, supersedes="rule-A-target", last_triggered_at=DAY)
+        self.seed_store([s_b, t_b, t_a, s_b_cross])
+        # In A, B's cross-project rule does NOT hide A's target.
+        self.assertIn("rule-A-target", self._retrievable_ids_for(self.project_a))
+
+        from_b = RR.audit_report(str(self.project_b), now=NOW)
+        cross_b = self.findings_by_code(from_b, "inapplicable_supersedes_target")
+        self.assertEqual(len(cross_b), 1)
+        expected_ids = sorted([s_b_cross["id"], t_a["id"]])
+        self.assertEqual(cross_b[0]["rule_ids"], expected_ids)
+        self.assertEqual(cross_b[0]["severity"], "warning")
+        # Owner of superseder (project B) does NOT see the unrelated valid B->B link.
+        self.assertEqual(len(self._sup_findings(from_b)), 1)
+
+        # --all from A and --all from B produce the exact same findings list.
+        all_from_a = RR.audit_report(str(self.project_a), show_all=True, now=NOW)
+        all_from_b = RR.audit_report(str(self.project_b), show_all=True, now=NOW)
+        self.assertEqual(all_from_a["findings"], all_from_b["findings"])
+        cross_all = self.findings_by_code(all_from_a, "inapplicable_supersedes_target")
+        self.assertEqual(len(cross_all), 1)
+        self.assertEqual(cross_all[0]["rule_ids"], expected_ids)
+
+    def test_issue2_cross_project_superseder_never_hides_active_stale_or_zero_hit(self) -> None:
+        # Exact review case 3: global rule-G active in A; project-B rule supersedes it.
+        g = self.make_rule(
+            "rule-G", scope="global", project=self.project_b,
+            created_at=OLD_DAY, last_triggered_at=OLD_DAY, hits=0,
+        )
+        b_sup = self.make_rule(
+            "rule-B-sup", project=self.project_b, supersedes="rule-G", last_triggered_at=DAY,
+        )
+        self.seed_store([g, b_sup])
+
+        # Precondition: rule-G is still retrievable in project A.
+        self.assertIn("rule-G", self._retrievable_ids_for(self.project_a))
+
+        def active_codes(report: dict) -> set[str]:
+            return {
+                f["code"] for f in report["findings"]
+                if "rule-G" in f["rule_ids"]
+                and f["code"] in ("never_triggered_active", "stale_active_rule")
+            }
+
+        for root, show_all in (
+            (self.project_a, False),
+            (self.project_a, True),
+            (self.project_b, True),
+        ):
+            with self.subTest(root=root.name, show_all=show_all):
+                report = RR.audit_report(str(root), show_all=show_all, now=NOW)
+                self.assertEqual(active_codes(report), {"never_triggered_active", "stale_active_rule"})
+        # From B (where B superseder does suppress G locally), still report because G lives elsewhere.
+        from_b = RR.audit_report(str(self.project_b), now=NOW)
+        self.assertEqual(active_codes(from_b), {"never_triggered_active", "stale_active_rule"})
+        self.assertEqual(len(self.findings_by_code(from_b, "partial_supersedes_scope")), 1)
+
+        # Control: without the superseder, the stale/zero-hit findings are identical.
+        self.seed_store([g])
+        control = RR.audit_report(str(self.project_a), now=NOW)
+        self.assertEqual(active_codes(control), active_codes(self.audit()))
+
+    def test_stale_skip_only_when_superseder_covers_all_target_contexts(self) -> None:
+        old_global = self.make_rule("rule-old-global", scope="global", hits=0, created_at=OLD_DAY, last_triggered_at=OLD_DAY)
+        old_a = self.make_rule("rule-old-a", scope="project", project=self.project_a, hits=0, created_at=OLD_DAY, last_triggered_at=OLD_DAY)
+        sup_a_project = self.make_rule("rule-sup-a", scope="project", project=self.project_a, supersedes="rule-old-a", last_triggered_at=DAY)
+        self.seed_store([old_global, old_a, sup_a_project])
+
+        # Global old target still active outside project A -> NOT skipped; A target fully covered -> skipped.
+        report_a = self.audit()
+        stale_ids = {f["rule_ids"][0] for f in self.findings_by_code(report_a, "stale_active_rule")}
+        self.assertIn("rule-old-global", stale_ids)
+        self.assertNotIn("rule-old-a", stale_ids)
+
+        # Adding an on global superseder of old_global covers all its contexts -> now skipped.
+        sup_global = self.make_rule("rule-sup-g", scope="global", supersedes="rule-old-global", last_triggered_at=DAY)
+        self.seed_store([old_global, old_a, sup_a_project, sup_global])
+        self.assertNotIn("rule-old-global", self._retrievable_ids_for(self.project_a))
+        report_a2 = self.audit()
+        report_all2 = self.audit(show_all=True)
+        for rep in (report_a2, report_all2):
+            stale_ids2 = {f["rule_ids"][0] for f in self.findings_by_code(rep, "stale_active_rule")}
+            zero_ids2 = {f["rule_ids"][0] for f in self.findings_by_code(rep, "never_triggered_active")}
+            self.assertNotIn("rule-old-global", stale_ids2 | zero_ids2)
+            self.assertNotIn("rule-old-a", stale_ids2 | zero_ids2)
+
+        # Non-'on' superseder (off/dismissed) never causes stale/zero-hit skipping.
+        sup_global_off = dict(sup_global, status="off")
+        self.seed_store([old_global, old_a, sup_a_project, sup_global_off])
+        rep_off = self.audit()
+        stale_off_ids = {f["rule_ids"][0] for f in self.findings_by_code(rep_off, "stale_active_rule")}
+        self.assertIn("rule-old-global", stale_off_ids)
+
     def test_product_invariants_schema_budget_and_stdlib_only(self) -> None:
         self.assertEqual(RR.STORE_VERSION, 1)
         self.assertEqual(RR.MAX_RESIDENT_RULES, 2)
@@ -869,12 +1122,20 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
     def _read(self, rel: str) -> str:
         return (REPO_ROOT / rel).read_text(encoding="utf-8")
 
-    def _git_head_text(self, rel: str) -> str:
+    def _git_baseline_text(self, rel: str) -> str:
         proc = subprocess.run(
-            ["git", "show", f"HEAD:{rel}"],
+            ["git", "show", f"{BASELINE_COMMIT}:{rel}"],
             cwd=str(REPO_ROOT), capture_output=True, check=True, timeout=30,
         )
         return proc.stdout.decode("utf-8").replace("\r\n", "\n")
+
+    def _git_blob_sha(self, ref: str, rel: str) -> str:
+        proc = subprocess.run(
+            ["git", "rev-parse", f"{ref}:{rel}"],
+            cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
+            check=True, timeout=30,
+        )
+        return proc.stdout.strip()
 
     def test_four_helper_copies_byte_identical(self) -> None:
         blobs = {(REPO_ROOT / rel).read_bytes() for rel in HELPER_COPIES}
@@ -965,15 +1226,69 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
             "one summary",
             "Persist **nothing before approval**",
             "rules.json",
-            "`add --when",
-            "`approve <id>",
+            'python "$RULES" add --when',
+            'python "$RULES" approve <id>',
             "off`, `dismissed`, or deleted",
         ):
             self.assertIn(token, flat, token)
         self.assertIn("另一个任务也会用到吗", "".join(section.split()))
         self.assertIn("Do not read other sessions' files or transcripts", flat)
-        self.assertIn("never write raw transcript text", flat.lower())
+        self.assertIn("never write transcript text or verbatim quotes", flat.lower())
         self.assertIn("never activate a `suggested` candidate without `approve`", flat)
+
+    def test_reflect_always_path_and_privacy_contract_all_four_skills(self) -> None:
+        for rel in SKILL_PATHS:
+            with self.subTest(skill=rel):
+                text = self._read(rel)
+                start = text.index("## Explicit rule reflection (opt-in)")
+                end = text.index("## Stop at a real capability boundary")
+                section = text[start:end]
+                flat = " ".join(section.split())
+                lower = flat.lower()
+
+                # Issue 4: always shown (default false) and --always gated on confirmation.
+                draft_list = section[section.index("For each draft show:"):section.index("5. Present all drafts")]
+                self.assertIn("`always`", draft_list)
+                self.assertIn("`always: false`", draft_list)
+                self.assertIn("`always: true`", draft_list)
+                self.assertNotIn("[--always]", section)
+                self.assertIn("pass `--always` only when that displayed draft explicitly stated `always: true` and the user confirmed it", flat)
+                self.assertIn("never pass `--always` on `approve` unless the displayed draft explicitly stated `always: true` and the user confirmed it", flat)
+                self.assertIn("including an unshown `always: true` flag", flat)
+
+                # Issue 5: helper path resolved from skill directory via $RULES, not project-relative.
+                self.assertIn("this skill directory", flat)
+                self.assertIn('RULES="/absolute/path/to/skills/echoback/scripts/repair_rules.py"', flat)
+                self.assertIn('python "$RULES" list --project .', flat)
+                self.assertIn('python "$RULES" add --when', flat)
+                self.assertIn('python "$RULES" approve <id>', flat)
+                self.assertNotIn("python scripts/repair_rules.py", text)
+                self.assertNotIn("`scripts/repair_rules.py list", text)
+
+                # Issue 6: no verbatim quotes at all, no transcript text in rules or on disk.
+                self.assertIn("never write transcript text or verbatim quotes (even non-sensitive ones) into rules or to disk", lower)
+                self.assertIn("distilled, paraphrased `when`/`then`", lower)
+                self.assertIn("never a verbatim quote", lower)
+                self.assertNotIn("verbatim sensitive quotes", section)
+
+        # Verify the documented helper invocation works from an ordinary non-repo project cwd.
+        with tempfile.TemporaryDirectory() as temp_name:
+            cwd_dir = Path(temp_name) / "ordinary-project"
+            cwd_dir.mkdir()
+            store_file = Path(temp_name) / "rules.json"
+            env = dict(
+                os.environ,
+                RULES=str(SCRIPT_PATH),
+                PRESSURE_REPAIR_RULES_FILE=str(store_file),
+                PYTHONIOENCODING="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(SCRIPT_PATH), "list", "--project", "."],
+                cwd=str(cwd_dir), env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("count", json.loads(proc.stdout))
+            self.assertFalse(store_file.exists())
 
     def test_structure_first_gate_in_reflect_approval_and_audit(self) -> None:
         skill = self._read("skills/echoback/SKILL.md")
@@ -1081,7 +1396,7 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
         self.assertIn("（152 个测试）", zh_ch)
         self.assertIn("168 regression tests", self._read("README.md"))
 
-        # Not released: manifests and package.json still match HEAD exactly.
+        # Not released: manifests and package.json still match pinned main baseline.
         for rel in (
             "package.json",
             ".claude-plugin/plugin.json",
@@ -1091,8 +1406,8 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
             "adapters/workbuddy/.codebuddy-plugin/plugin.json",
         ):
             current = json.loads(self._read(rel))
-            head = json.loads(self._git_head_text(rel))
-            self.assertEqual(current, head, rel)
+            baseline = json.loads(self._git_baseline_text(rel))
+            self.assertEqual(current, baseline, rel)
         self.assertEqual(json.loads(self._read("package.json"))["version"], "0.8.5")
 
         # No hook additions, no DSH JS changes, no CI loosening.
@@ -1104,9 +1419,45 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
         ):
             self.assertEqual(
                 self._read(rel).replace("\r\n", "\n"),
-                self._git_head_text(rel),
+                self._git_baseline_text(rel),
                 rel,
             )
+
+    def test_unmodified_paths_match_pinned_baseline_in_worktree_index_and_head(self) -> None:
+        # Prove BASELINE_COMMIT is an ancestor of HEAD and matches original main baseline.
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", BASELINE_COMMIT, "HEAD"],
+            cwd=str(REPO_ROOT), check=True, timeout=30,
+        )
+        protected = (
+            "package.json",
+            ".claude-plugin/plugin.json",
+            ".codex-plugin/plugin.json",
+            "adapters/dsh/package.json",
+            "adapters/antigravity/plugin.json",
+            "adapters/workbuddy/.codebuddy-plugin/plugin.json",
+            "adapters/dsh/index.js",
+            "hooks/hooks.json",
+            "hooks/codex-hooks.json",
+            ".github/workflows/ci.yml",
+        )
+        for rel in protected:
+            base_blob = self._git_blob_sha(BASELINE_COMMIT, rel)
+            # Must hold for HEAD tree (catches commits on feature branch),
+            # index/worktree (catches uncommitted changes).
+            self.assertEqual(self._git_blob_sha("HEAD", rel), base_blob, f"HEAD:{rel}")
+            worktree_sha = subprocess.run(
+                ["git", "hash-object", rel],
+                cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
+                check=True, timeout=30,
+            ).stdout.strip()
+            self.assertEqual(worktree_sha, base_blob, f"worktree:{rel}")
+            index_out = subprocess.run(
+                ["git", "ls-files", "-s", "--", rel],
+                cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
+                check=True, timeout=30,
+            ).stdout.split()
+            self.assertEqual(index_out[1], base_blob, f"index:{rel}")
 
 
 if __name__ == "__main__":

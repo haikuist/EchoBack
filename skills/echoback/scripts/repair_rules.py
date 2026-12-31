@@ -4460,6 +4460,43 @@ def _audit_similarity_pair(
     return min(1.0, max(full_score, then_score))
 
 
+def _supersede_scope_relation(
+    superseder: Dict[str, Any], target: Dict[str, Any]
+) -> str:
+    """Relate an active superseder's project scope to an active target's scope.
+
+    Returns "full" when the superseder applies in every context where target
+    applies (so target is suppressed wherever target is active), "partial" when
+    target remains active outside superseder's scope, and "none" when they share
+    no applicable project context (target is never suppressed).
+    """
+    s_scope = _rule_scope(superseder)
+    t_scope = _rule_scope(target)
+    s_pid = _trim_source_whitespace(superseder.get("project_id", ""))
+    t_pid = _trim_source_whitespace(target.get("project_id", ""))
+    if s_scope == "global":
+        return "full"
+    if t_scope == "global":
+        return "partial" if s_pid else "none"
+    if not s_pid or not t_pid or s_pid != t_pid:
+        return "none"
+    return "full"
+
+
+def _is_fully_superseded_on_rule(
+    target: Dict[str, Any],
+    supersede_links_by_target: Dict[str, List[Dict[str, Any]]],
+) -> bool:
+    """True only if an 'on' superseder hides target wherever target applies."""
+    target_id = target.get("id")
+    for superseder in supersede_links_by_target.get(target_id, ()):
+        if superseder["id"] == target_id:
+            continue
+        if _supersede_scope_relation(superseder, target) == "full":
+            return True
+    return False
+
+
 def audit_report(
     project_start: Optional[str] = None,
     *,
@@ -4591,14 +4628,17 @@ def audit_report(
             "review_rules",
         )
 
-    # Precompute supersede sets from approved 'on' rules (pure store data, no clock).
-    superseded_by_on_ids = {
-        sup
-        for item in all_rules
-        if item["status"] == "on"
-        for sup in [_rule_supersedes(item)]
-        if sup
-    }
+    # Precompute 'on' supersede links by target id. Skipping stale/zero-hit checks
+    # uses per-target scope coverage (same scope semantics as retrieval's
+    # _active_retrievable_rules in every context where target applies), never a
+    # store-wide set of superseded ids.
+    supersede_links_by_target: Dict[str, List[Dict[str, Any]]] = {}
+    for candidate in all_rules:
+        if candidate["status"] != "on":
+            continue
+        sup_target = _rule_supersedes(candidate)
+        if sup_target:
+            supersede_links_by_target.setdefault(sup_target, []).append(candidate)
     signatures: Dict[str, Tuple[Any, ...]] = {}
     for item in scoped_rules:
         signatures[item["id"]] = _constraint_signature(
@@ -4731,35 +4771,52 @@ def audit_report(
                         f"supersedes target has status '{target['status']}' instead of 'on'; superseding an inactive target has no retrieval effect.",
                         "review_supersedes",
                     )
-                elif not _rule_applies_to_project(target, allowed_project_ids):
-                    add_finding(
-                        "inapplicable_supersedes_target",
-                        "warning",
-                        [rid, target["id"]],
-                        "supersedes target is an active project-scoped rule belonging to another project; it is not suppressed in its own project.",
-                        "review_supersedes",
-                    )
-                elif _rule_scope(target) == "global" and scope == "project":
-                    add_finding(
-                        "partial_supersedes_scope",
-                        "info",
-                        [rid, target["id"]],
-                        "A project-scoped rule supersedes a global rule; the global target remains active outside this project.",
-                        "review_supersedes",
-                    )
+                else:
+                    relation = _supersede_scope_relation(item, target)
+                    if relation == "none":
+                        add_finding(
+                            "inapplicable_supersedes_target",
+                            "warning",
+                            [rid, target["id"]],
+                            "No shared applicable project context: superseder never applies in a project where this active target applies, so target is never suppressed.",
+                            "review_supersedes",
+                        )
+                    elif relation == "partial":
+                        add_finding(
+                            "partial_supersedes_scope",
+                            "info",
+                            [rid, target["id"]],
+                            "A project-scoped rule supersedes a global rule; the global target is suppressed only within this rule's project and remains active elsewhere.",
+                            "review_supersedes",
+                        )
 
-        if status == "on" and rid not in superseded_by_on_ids:
+        fully_superseded = _is_fully_superseded_on_rule(
+            item, supersede_links_by_target
+        )
+        if status == "on" and not fully_superseded:
             always_note = (
                 " Rule is marked always=true (red-line resident); rare red-line coverage may be intentional."
                 if _rule_always(item)
                 else ""
             )
-            last_raw = _rule_last_triggered_at(item)
+            last_field = item.get("last_triggered_at")
+            last_invalid = (
+                "last_triggered_at" in item
+                and last_field is not None
+                and (
+                    not isinstance(last_field, str)
+                    or not _trim_source_whitespace(last_field)
+                    or _parse_iso_timestamp_ms(last_field) is None
+                )
+            )
             last_ms = (
-                _parse_iso_timestamp_ms(last_raw) if last_raw is not None else None
+                _parse_iso_timestamp_ms(last_field)
+                if not last_invalid and last_field is not None
+                else None
             )
             last_age = _audit_age_days(last_ms, now_ms)
-            if last_raw is not None and last_age is not None and last_age >= stale_days:
+            # Never derive staleness from an unparseable last_triggered_at.
+            if not last_invalid and last_ms is not None and last_age is not None and last_age >= stale_days:
                 add_finding(
                     "stale_active_rule",
                     "info",
@@ -4769,9 +4826,19 @@ def audit_report(
                 )
             created_ms = _parse_iso_timestamp_ms(item.get("created_at"))
             created_age = _audit_age_days(created_ms, now_ms)
-            no_recent_trigger = last_age is None or last_age >= zero_hits_days
+            hits_invalid = (
+                "hits" in item and _nonneg_count(item.get("hits")) is None
+            )
+            no_recent_trigger = last_ms is None or (
+                last_age is not None and last_age >= zero_hits_days
+            )
+            # Never infer "0 hits / no recent trigger" from invalid raw fields
+            # that were merely coerced to defaults by tolerant readers.
             if (
-                _rule_hits(item) == 0
+                not hits_invalid
+                and not last_invalid
+                and created_ms is not None
+                and _rule_hits(item) == 0
                 and no_recent_trigger
                 and created_age is not None
                 and created_age >= zero_hits_days

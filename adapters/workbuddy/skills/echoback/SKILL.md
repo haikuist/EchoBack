@@ -213,14 +213,23 @@ directory and run from the current project root with Python 3.12-3.13 (minimum 3
   pressure near/at the 5-candidate cap; long-zero-hit `on` rules
   (`--zero-hits-days`, default `--stale-days`) and `on` rules whose
   `last_triggered_at` is older than `--stale-days` (missing/null
-  `last_triggered_at` never counts as stale; `always` red-lines only get an
-  `info` review caveat; active rules superseded by another `on` rule are
-  skipped); exact duplicates and near duplicates (`rule_similarity` and
-  `_same_rule_kind` gated on matching constraint signatures so opposites are
-  not flagged for merging); `supersedes` links that are broken/missing,
-  self-referencing, pointing to an inactive (`off`/`suggested`/`dismissed`)
-  target, pointing to another project's active rule, or a project rule only
-  partially suppressing a global target; empty `when`; legacy implicit
+  `last_triggered_at` never counts as stale; an unparseable `last_triggered_at`
+  or invalid `hits` is reported as `invalid_metadata` and never used to infer
+  staleness, zero hits, or "no recent trigger"; `always` red-lines only get an
+  `info` review caveat; an active rule is skipped as superseded only when an
+  `on` superseder covers every project context where that target applies — a
+  project-scoped superseder never suppresses stale/zero-hit reporting for a
+  global target outside that project, and another project's superseder never
+  hides a current-project target); exact duplicates and near duplicates
+  (`rule_similarity` and `_same_rule_kind` gated on matching constraint
+  signatures so opposites are not flagged for merging); `supersedes` links
+  that are broken/missing, self-referencing, pointing to an inactive
+  (`off`/`suggested`/`dismissed`) target, sharing no applicable project scope
+  with an active target (`inapplicable_supersedes_target` — for example two
+  `project`-scoped rules in different projects; a `global` superseder of
+  another project's target or a same-project link checked with `--all` IS
+  effective and is NOT flagged), or a project rule only partially suppressing
+  a global target (`partial_supersedes_scope`); empty `when`; legacy implicit
   `scope`, blank `project_id`/`project_name` on `project` rules (blank
   `project_id` orphans match no project and are included even without `--all`), malformed
   optional metadata, duplicate canonical tags or duplicate/unmatchable
@@ -353,11 +362,19 @@ conversation turn the user already requested.
 Rules for a reflection pass:
 
 1. Read only the **current session conversation context** and the existing
-   local store via `list` (for example `python scripts/repair_rules.py list
-   --project .`; add `--all` only if the user asks to check cross-project
-   duplicates). Do not read other sessions' files or transcripts, do not scan
-   `~/.claude` or `~/.dsh` histories, and never write raw transcript text to
-   disk or copy verbatim sensitive quotes into rules.
+   local store via `list`. Resolve the helper script inside **this skill
+   directory** first — `scripts/repair_rules.py` is relative to this skill
+   directory, not to the project root — and set `RULES` to its absolute path
+   (for example `RULES="/absolute/path/to/skills/echoback/scripts/repair_rules.py"`
+   or the installed plugin's skill path). Run from the project root with
+   `python "$RULES" list --project .` (add `--all` only if the user asks to
+   check cross-project duplicates; in PowerShell use `python $RULES ...`).
+   Never invoke the helper through a bare project-relative `scripts/repair_rules.py`
+   path from an ordinary project root. Do not read other sessions' files or
+   transcripts, and do not scan `~/.claude` or `~/.dsh` histories. Never write
+   transcript text or verbatim quotes (even non-sensitive ones) into rules or
+   to disk: rules store only distilled, paraphrased `when`/`then` statements,
+   never raw excerpts.
 2. Candidate sources are limited to this session's:
    - explicit user preferences stated by the user;
    - decisions the user confirmed, together with their rationale;
@@ -371,10 +388,14 @@ Rules for a reflection pass:
    it.
 4. Propose **at most 3 candidates per pass** (0 is a valid result; never pad).
    For each draft show:
-   - proposed `when` and `then` (short if-then, within the 240 / 500 character
-     limits, with `when` filled in — never empty);
+   - proposed `when` and `then` (distilled paraphrase, never a verbatim quote;
+     short if-then, within the 240 / 500 character limits, with `when` filled
+     in — never empty);
    - suggested scope (`project` default; `global` only when genuinely
      cross-project);
+   - explicit `always` flag (`always: false` by default; `always: true` only if
+     proposing a resident red-line rule, and state that it occupies a
+     session-start resident slot);
    - optional `--tag` and `--file-glob` metadata, and `--supersedes` if the
      draft is meant to replace an approved rule;
    - any matching existing `suggested` candidate id from `list` (propose
@@ -385,18 +406,24 @@ Rules for a reflection pass:
      reason stated).
 5. Present all drafts in **one summary** and ask for one explicit decision
    (approve all, approve specific items/edits, or reject). Show the full
-   `when`/`then` before asking; approval never extends to items not shown or
-   edits the user did not confirm.
+   `when`/`then` and `always` value before asking; approval never extends to
+   items not shown or edits the user did not confirm (including an unshown
+   `always: true` flag).
 6. Persist **nothing before approval**: unapproved reflect drafts stay in the
    conversation only — never write them to `rules.json`, notes files, or
    project config. After the user explicitly approves specific items, persist
-   **only** those approved items using existing commands from the project root:
-   - new approved rule: `add --when "..." --then "..." [--scope project|global]
-     [--tag TAG] [--file-glob GLOB] [--supersedes ID] [--always]` (`add` creates
-     an active `on` rule, so run it only for rules the user just approved);
+   **only** those approved items using the `$RULES` absolute helper path from
+   item 1, run from the project root:
+   - new approved rule: `python "$RULES" add --when "..." --then "..."
+     [--scope project|global] [--tag TAG] [--file-glob GLOB] [--supersedes ID]`
+     — pass `--always` only when that displayed draft explicitly stated
+     `always: true` and the user confirmed it (`add` creates an active `on`
+     rule, so run it only for rules the user just approved);
    - matching existing `suggested` candidate the user approves:
-     `approve <id> [--scope project|global] [--when "..."] [--then "..."]`
-     (fill `--when` if the candidate's `when` is empty). Never approve other
+     `python "$RULES" approve <id> [--scope project|global] [--when "..."]
+     [--then "..."]` (fill `--when` if the candidate's `when` is empty; never
+     pass `--always` on `approve` unless the displayed draft explicitly stated
+     `always: true` and the user confirmed it). Never approve other
      `suggested` candidates the user did not select, and never `dismiss`
      unselected candidates without asking.
 7. Confirm the script result and report concisely what was actually written or
