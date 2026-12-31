@@ -10,7 +10,13 @@ All notable changes to EchoBack are documented here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Added
+- Read-only rule hygiene audit (`audit` in `repair_rules.py`, synced across all four helper copies): deterministic local checks for stale `suggested` candidates and 5-slot queue pressure, long-zero-hit or stale-triggered `on` rules (missing `last_triggered_at` never counts as stale; superseded `on` rules skipped; `always` rules flagged only as `info` with a red-line caveat), exact/near duplicates gated on matching constraint signatures, broken/self/inactive/cross-project/partial-scope `supersedes`, empty `when`, legacy/malformed scope and optional metadata, duplicate canonical tags and duplicate/`./`-prefixed `file_globs`, and rule-count size review. Human-readable by default, `--json` for scripts, advisory symbolic `suggested_action` labels with no raw rule text or executable write commands, strict zero writes (no store creation, locks, logs, or legacy migration), exit 0 even with findings (non-zero only for corrupt store or invalid arguments), and byte-stable output with fixed `--now`. Store schema `version: 1` and the 2 resident + 3 dynamic budget are unchanged.
+
 ### Changed
+- Skill-layer explicit rule reflection (opt-in only, triggered only by explicit user requests such as `复盘一下可复用规则` / `reflect EchoBack`, never automatic or hook-driven): reads only current conversation context plus `list`, proposes at most 3 durability-tested `When`/`Then` drafts with scope/metadata suggestions, and persists nothing before explicit user approval — approved items only go through existing `add` or `approve <id>`. Updated `SKILL.md` description and synced all four `SKILL.md` cores; no new hooks, model calls, or schema fields.
+- Structure-first routing gate added uniformly to explicit reflection, candidate approval, and `audit` review in `SKILL.md`, READMEs, and the 1.0 contract: prefer concrete tests, lint/type checks, schema, config, hooks, generators, or runtime assertions (with a named file/command/check landing spot) for mechanical lessons; four-way split (one-off → skip; mechanical → structure; systemic → docs/architecture; recurring judgment preference → EchoBack rule); explicit fallback rules must state their reason at approval time and never auto-edit project config or block genuine user preferences deterministically.
+
 - Renamed from Pressure Repair to **EchoBack**: your corrections echo back at the moment they matter. Repository, skill, and DSH bundle (`dsh-echoback`) renamed; old URLs redirect.
 
 ## [0.8.5] — 2026-12-26

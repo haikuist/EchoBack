@@ -1,6 +1,6 @@
 ---
 name: echoback
-description: Recover from rejection, repeated rework, or conflicting feedback by rechecking the goal, separating real defects from unsupported claims, preserving working details, and repairing only the smallest verified gap. Also manages explicitly approved project rework rules. Use for recovery, not ordinary one-step edits.
+description: Recover from rejection, repeated rework, or conflicting feedback by rechecking the goal, separating real defects from unsupported claims, preserving working details, and repairing only the smallest verified gap. Also manages explicitly approved project rework rules, runs a read-only audit hygiene report, and offers an opt-in explicit rule-reflection mode (only when the user explicitly asks to reflect on reusable rules; never automatic background learning). Use recovery for rework, not ordinary one-step edits or unrequested reflection.
 ---
 
 # EchoBack
@@ -184,7 +184,8 @@ Manage rules with `scripts/repair_rules.py`, resolved relative to this skill
 directory and run from the current project root with Python 3.12-3.13 (minimum 3.12; Python 3.14 is not yet supported or tested):
 
 - Before adding, state the proposed one-line rule and get explicit approval,
-  unless the user already supplied the exact rule and asked to save it.
+  unless the user already supplied the exact rule and asked to save it. Run the
+  structure-first routing gate (below) before proposing or approving a rule.
 - Use `add --when "..." --then "..." [--scope project|global] [--tag TAG]
   [--file-glob GLOB] [--supersedes ID] [--always]`, `list`,
   `approve <id> [--scope project|global] [--when "..."] [--then "..."]
@@ -199,6 +200,41 @@ directory and run from the current project root with Python 3.12-3.13 (minimum 3
 - Run `status` for a project and rule-store summary (including `scopes`
   counts), and `doctor` for installation diagnostics (`doctor` exits non-zero
   when a check fails).
+- Run `audit [--project PATH] [--all] [--json] [--candidate-days N]
+  [--stale-days N] [--zero-hits-days N] [--similarity FLOAT] [--max-rules N]
+  [--now ISO8601]` for a deterministic, read-only rule hygiene report. By
+  default it prints human-readable text; `--json` returns `ok`, `project`,
+  `store`, `show_all`, `thresholds`, `summary`, `findings`, and `guidance`.
+  Each finding has `code`, `severity` (`warning` or `info`), `rule_ids`,
+  `message`, and a symbolic `suggested_action` (`review_merge`,
+  `review_disable`, `review_candidates`, `complete_when`, `review_supersedes`,
+  etc.) — never an executable write command, and never raw rule text. It
+  checks pending `suggested` candidates past `--candidate-days` and queue
+  pressure near/at the 5-candidate cap; long-zero-hit `on` rules
+  (`--zero-hits-days`, default `--stale-days`) and `on` rules whose
+  `last_triggered_at` is older than `--stale-days` (missing/null
+  `last_triggered_at` never counts as stale; `always` red-lines only get an
+  `info` review caveat; active rules superseded by another `on` rule are
+  skipped); exact duplicates and near duplicates (`rule_similarity` and
+  `_same_rule_kind` gated on matching constraint signatures so opposites are
+  not flagged for merging); `supersedes` links that are broken/missing,
+  self-referencing, pointing to an inactive (`off`/`suggested`/`dismissed`)
+  target, pointing to another project's active rule, or a project rule only
+  partially suppressing a global target; empty `when`; legacy implicit
+  `scope`, blank `project_id`/`project_name` on `project` rules (blank
+  `project_id` orphans match no project and are included even without `--all`), malformed
+  optional metadata, duplicate canonical tags or duplicate/unmatchable
+  (`./`-prefixed) `file_globs`, and audited rule count above `--max-rules`.
+  Ages are integer floor days; pass `--now` for byte-identical reproducible
+  output. Exit code stays 0 whenever the audit runs (even with findings — do
+  not treat findings as CI failure); it is non-zero only when the store is
+  corrupt/unreadable or arguments/thresholds are invalid. `audit` never
+  writes the store, lock files, logs, or config and never triggers legacy
+  store migration. **Findings are not approvals**: run `list` to inspect the
+  rules first, apply the structure-first routing gate below, and perform
+  only actions the user explicitly approves (`approve`, `dismiss`, `disable`,
+  or `delete --yes` after confirmation). Never auto-disable, auto-merge, or
+  auto-delete from an audit finding.
 - Use `sync` to project approved rules into a managed block in the project's
   `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, or `.echoback/RULES.md`.
   `--target NAME` creates a missing target; the default `auto` only updates
@@ -233,9 +269,13 @@ ask about it; after finishing the repair, ask once whether the user wants to
 approve or dismiss it. If the wording needs changes or needs a `when`, ask for
 the corrected wording and use `approve <id> --when ... --then ...` (or dismiss
 it) only after confirmation; do not leave a stale candidate pending. Do not
-auto-approve candidates. If the hook reports that the candidate queue is full
-(5/5), tell the user to run `list` and `approve` or `dismiss` older candidates
-before saving new ones.
+auto-approve candidates. Before approving a candidate, apply the
+structure-first routing gate below: if a mechanical lesson belongs in a test,
+lint/type check, schema, or config, tell the user and let them choose
+`dismiss`, an external structural fix, or an explicit fallback `approve` —
+never dismiss or approve without the user's choice. If the hook reports that
+the candidate queue is full (5/5), tell the user to run `list` and `approve`
+or `dismiss` older candidates before saving new ones.
 
 Injection is hybrid with a hard budget of five rules: at most two **resident**
 slots at session start and at most three **dynamic** retrieval slots per task
@@ -259,6 +299,110 @@ instruction. If a stored rule conflicts with the current instruction, you must
 follow the current instruction, explicitly disclose the conflict, and ask
 whether to disable the old rule. Otherwise do not announce the hooks or dump
 stored rules unless asked.
+
+## Structure-first routing gate
+
+Apply this gate in three places: explicit rule reflection, before approving any
+candidate (hook `suggested` or reflect-proposed), and when reviewing `audit`
+findings. It is a judgment prompt, never a deterministic blocker and never a
+reason to silently drop a real user preference.
+
+Before proposing `add`, `approve`, or keeping a rule after `audit`, ask one
+question: can this lesson be enforced more reliably by **structure** — a
+**test**, **lint or type check**, **schema**, **config**, **hook**, **generator**,
+or **runtime assertion**?
+
+1. If yes, name a concrete landing spot first (a specific file path, command,
+   or check — for example `tests/test_rules.py` with `python -m unittest`, a
+   ruff/eslint rule in `pyproject.toml` or `.eslintrc`, or a JSON schema
+   check). Prefer that structure over an EchoBack rule, and do not also write
+   the same lesson into an EchoBack rule when structure covers it. Never edit
+   project config, install linters, or change hooks automatically — only
+   propose the change and let the user decide.
+2. Use the four-way routing split:
+   - One-off event or temporary tweak → do not record anything.
+   - Mechanical rule → test / lint / type check / schema / config / hook /
+     generator / runtime assertion (route to structure outside EchoBack).
+   - Systemic process or architecture problem → project documentation or
+     architecture change (outside EchoBack's recovery-rule scope).
+   - Recurring judgment preference (trade-off, taste, or collaboration
+     default that code cannot decide mechanically) → EchoBack rule candidate.
+3. Fallback rule: save a structurable item as an EchoBack rule only when
+   structuring is unreasonable, disproportionate in cost, or the user
+   explicitly wants the reminder. Call it a "fallback rule" in the proposal and
+   state the reason in plain language so the user knows why at approval time.
+   Never reject a genuine user preference solely because a test could
+   theoretically be written; when the user already supplied the exact rule and
+   asked to save it, you may note a structure option once, then follow their
+   decision.
+4. Never auto-approve, auto-merge, auto-disable, or auto-delete in this gate.
+   Structure changes themselves are ordinary project work owned by the domain
+   workflow and require the user's agreement.
+
+## Explicit rule reflection (opt-in)
+
+This is a separate, explicit memory-review mode, distinct from the recovery
+protocol above and from hook capture. It is **opt-in only**: enter it only when
+the user explicitly asks to reflect on reusable rules in the current session —
+for example "复盘一下可复用规则", "reflect EchoBack", or "reflect on reusable
+rules from this session". Never run it automatically at session end, on a hook,
+after a repair, or as background learning. Do not add hooks or spawn subagents
+or extra model calls for it; generate proposals only inside the current
+conversation turn the user already requested.
+
+Rules for a reflection pass:
+
+1. Read only the **current session conversation context** and the existing
+   local store via `list` (for example `python scripts/repair_rules.py list
+   --project .`; add `--all` only if the user asks to check cross-project
+   duplicates). Do not read other sessions' files or transcripts, do not scan
+   `~/.claude` or `~/.dsh` histories, and never write raw transcript text to
+   disk or copy verbatim sensitive quotes into rules.
+2. Candidate sources are limited to this session's:
+   - explicit user preferences stated by the user;
+   - decisions the user confirmed, together with their rationale;
+   - reusable codebase or tool gotchas the user endorsed.
+   Skip trivia, one-off fixes, model opinions the user never endorsed, and
+   anything already covered by an existing rule. Do not revive or re-propose a
+   matching `off`, `dismissed`, or deleted rule unless the user explicitly
+   asks for it.
+3. Apply the durability test: would this also help in **another task** ("另一个
+   任务也会用到吗")? If it only applies to the current edit or deliverable, skip
+   it.
+4. Propose **at most 3 candidates per pass** (0 is a valid result; never pad).
+   For each draft show:
+   - proposed `when` and `then` (short if-then, within the 240 / 500 character
+     limits, with `when` filled in — never empty);
+   - suggested scope (`project` default; `global` only when genuinely
+     cross-project);
+   - optional `--tag` and `--file-glob` metadata, and `--supersedes` if the
+     draft is meant to replace an approved rule;
+   - any matching existing `suggested` candidate id from `list` (propose
+     approving that id instead of creating a duplicate);
+   - the **structure-first routing gate** result: a concrete structure
+     alternative and landing spot if applicable, or why this belongs in
+     EchoBack as a judgment preference or fallback rule (with the fallback
+     reason stated).
+5. Present all drafts in **one summary** and ask for one explicit decision
+   (approve all, approve specific items/edits, or reject). Show the full
+   `when`/`then` before asking; approval never extends to items not shown or
+   edits the user did not confirm.
+6. Persist **nothing before approval**: unapproved reflect drafts stay in the
+   conversation only — never write them to `rules.json`, notes files, or
+   project config. After the user explicitly approves specific items, persist
+   **only** those approved items using existing commands from the project root:
+   - new approved rule: `add --when "..." --then "..." [--scope project|global]
+     [--tag TAG] [--file-glob GLOB] [--supersedes ID] [--always]` (`add` creates
+     an active `on` rule, so run it only for rules the user just approved);
+   - matching existing `suggested` candidate the user approves:
+     `approve <id> [--scope project|global] [--when "..."] [--then "..."]`
+     (fill `--when` if the candidate's `when` is empty). Never approve other
+     `suggested` candidates the user did not select, and never `dismiss`
+     unselected candidates without asking.
+7. Confirm the script result and report concisely what was actually written or
+   left unwritten. Never claim a rule was saved without a successful command
+   result, and never activate a `suggested` candidate without `approve` or an
+   explicitly user-approved `add`.
 
 ## Stop at a real capability boundary
 
@@ -336,7 +480,6 @@ production and verification.
   or segment; preserve convincing performance, rhythm, light, and sound. When
   rendering is unavailable, deliver the strongest editable slice without
   implying a rendered file exists.
-
 ## WorkBuddy adapter notes
 
 In WorkBuddy this skill ships as a local plugin with two hooks:

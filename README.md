@@ -266,6 +266,7 @@ The table uses Bash syntax. In PowerShell, use `python $RULES` instead of `pytho
 | --- | --- |
 | Show current project and rule-store summary | `python "$RULES" status` |
 | Run installation diagnostics | `python "$RULES" doctor` |
+| Run a read-only rule hygiene audit (human-readable or `--json`) | `python "$RULES" audit [--all] [--json] [--candidate-days N] [--stale-days N] [--zero-hits-days N] [--similarity FLOAT] [--max-rules N] [--now ISO8601]` |
 | List rules for the current project | `python "$RULES" list` |
 | List rules for every project | `python "$RULES" list --all` |
 | Save an explicitly approved rule | `python "$RULES" add --when "rework affects a report section" --then "preserve verified evidence and revise only the defective section" [--scope project\|global] [--always]` |
@@ -310,6 +311,42 @@ Important command behavior:
 - Use `approve` or `dismiss` for candidates. `approve --scope global` (or `--global`) promotes a candidate to global scope; `approve <id> --when ... --then ...` fills or corrects a candidate before it becomes active. `disable` and `enable` apply to approved rules, not to `suggested` or `dismissed` candidates. `add` never deletes or dismisses other suggested candidates.
 - `delete` requires `--yes`; pass it only after the user has confirmed deletion.
 - Disabled, dismissed, and deleted rules are not reactivated automatically.
+- Before proposing `add` or approving a candidate, apply the **structure-first routing gate** (below). `audit` findings are advisory only — never treat a finding as approval to change a rule.
+
+### Rule hygiene audit (`audit`)
+
+`audit` is a deterministic, read-only hygiene report for the local JSON store. It complements `status` (counts) and `doctor` (installation checks); it never writes rules or files, never takes a write lock or creates lock files, never writes `injection.log`/`session-mutes.json`, and never triggers legacy store migration. Schema `version: 1`, stored rule fields, and the 2 resident + 3 dynamic budget are unchanged.
+
+By default `audit` prints human-readable text; `--json` returns machine-readable JSON with `ok`, `project`, `store`, `show_all`, `thresholds`, `summary` (total/store_total/counts/scopes/findings/by_severity/by_code), `findings`, and `guidance`. Each finding contains `code`, `severity` (`warning` or `info`), `rule_ids`, `message`, and a symbolic `suggested_action` (for example `review_merge`, `review_disable`, `review_candidates`, `complete_when`, `review_supersedes`, `review_scope`, `review_tags`, `review_file_globs`, `review_metadata`, `review_rules`). Findings never include raw `when`/`then` text or ready-to-run write commands.
+
+Checks performed on rules applicable to the current project (or every project with `--all`):
+
+| Area | Finding codes | Notes |
+| --- | --- | --- |
+| Candidate backlog & queue pressure | `candidate_queue_full`, `candidate_queue_near_limit`, `stale_candidate` | Current-project suggested queue at 5/5 (`warning`) or 4/5 (`info`); pending candidates aged >= `--candidate-days` (default 7, by `created_at`) |
+| Inactive-looking approved rules | `never_triggered_active`, `stale_active_rule` | `hits == 0` and no recent trigger (`--zero-hits-days`, default = `--stale-days` = 90), or `last_triggered_at` aged >= `--stale-days`. Missing/null `last_triggered_at` is never treated as stale; active rules superseded by another `on` rule are skipped; `always` red-lines get an explicit caveat and never rise above `info` |
+| Duplicates | `duplicate_rules`, `near_duplicate_rules` | Exact normalized `when`/`then` match, or `rule_similarity` >= `--similarity` (default 0.85) / `_same_rule_kind` **and** matching `_constraint_signature` (negation/quantity/name/direction guards prevent flagging opposites). Only `on` and `suggested` rules are compared; merging is a manual suggestion only |
+| `supersedes` links | `broken_supersedes`, `self_supersedes`, `inactive_supersedes_target`, `inapplicable_supersedes_target`, `partial_supersedes_scope` | Missing/deleted target, self-reference, `off`/`suggested`/`dismissed` target, target belonging to another project, or project rule partially suppressing a global target |
+| Shape & scope hygiene | `missing_when`, `legacy_implicit_scope`, `scope_project_mismatch`, `invalid_metadata` | Empty `when` (`warning` on approved rules, `info` on `suggested`), missing legacy `scope` field (defaults to `project`, never rewritten on read), blank `project_id`/`project_name` on `project` rules (blank-`project_id` orphans match no project and are included even without `--all`), malformed optional metadata (invalid timestamps, bad list types, negative counters) |
+| Tags, globs, and size | `duplicate_tags`, `duplicate_file_globs`, `unmatchable_file_glob`, `rule_count_high` | Canonical tag collisions/synonyms, duplicate globs after slash normalization, `./`-prefixed globs (never match normalized project-relative paths), audited rule count > `--max-rules` (default 50, minimum 1) |
+
+Thresholds (`--candidate-days`, `--stale-days`, `--zero-hits-days`) are non-negative integer floor days (0 flags any non-future item); `--similarity` must be in `(0, 1]`; `--max-rules` must be >= 1; `--now` accepts an ISO-8601 timestamp for reproducible age calculations (without `--now`, output is byte-stable within the same age bucket because timestamps come only from the store and `age_days` is an integer). Invalid thresholds or a corrupt/unsupported store exit non-zero; otherwise **`audit` always exits 0 even when findings exist**, so it never fails CI on findings alone. Like `doctor`, diagnostics do not echo rule text.
+
+**Findings are not approvals.** Inspect rules with `list` first; run `approve`, `dismiss`, `disable`, or `delete --yes` only after explicit user confirmation. EchoBack never auto-merges, auto-disables, auto-dismisses, or auto-deletes rules.
+
+### Explicit reflect mode and structure-first routing (skill workflows)
+
+These two workflows live in `SKILL.md` only: **no new hooks, no background jobs, no subagents, no new model calls, no new CLI write commands, and no schema changes.** They use only the user's current conversation turn and existing `list`/`add`/`approve`/`dismiss` commands.
+
+- **Explicit `reflect` candidate workflow (opt-in only):** triggered only when the user explicitly asks — e.g. `复盘一下可复用规则` or `reflect EchoBack`. It never runs automatically at session end or from hooks. The agent reads only the current session context and runs `list` to deduplicate (never reading other sessions' transcripts or scanning host history directories, and never writing transcript text to rules or disk). It considers only this session's explicit user preferences, user-confirmed decisions with rationale, and user-endorsed reusable codebase/tool gotchas; it skips trivia, one-off fixes, already-covered items, and `off`/`dismissed`/deleted matches the user did not ask to revive.
+- **Durability & limits:** each draft must pass the durability test ("would this help in another task / 另一个任务也会用到吗"), proposes **at most 3 candidates** per pass (0 is fine), and shows `when` (non-empty), `then`, suggested `scope` (`project` default), optional `--tag`/`--file-glob`/`--supersedes`, any matching existing `suggested` id, and its structure-first routing result.
+- **Approval gate (unchanged and strict):** all drafts are shown in one summary for one explicit user decision. **Nothing is persisted before approval** — unapproved drafts stay in chat only. Only approved items are written, via existing `add` (new approved rule → `on`; run only after explicit approval) or `approve <id>` for an existing `suggested` candidate (filling `--when` via `approve --when ...` if needed). Unselected `suggested` candidates are never approved or dismissed silently. Current user instructions still override stored rules.
+- **Structure-first routing gate (applied in reflect, candidate approval, and audit review):** before turning a lesson into a rule, ask whether a **test, lint/type check, schema, config, hook, generator, or runtime assertion** can enforce it more reliably. If so, name a concrete landing spot (file/command/check) and prefer structure over duplicating it into EchoBack — **never** auto-edit project config or install linters. Four-way routing:
+  - one-off event → do not record;
+  - mechanical rule → test / lint / type check / schema / config / hook / generator / runtime assertion;
+  - systemic problem → project documentation / architecture change;
+  - recurring judgment preference → EchoBack rule candidate.
+  When structuring is unreasonable, disproportionate, or the user explicitly wants a reminder, a **fallback rule** may be proposed with the reason stated plainly at approval time. This gate is a judgment prompt, not a deterministic blocker — never reject a genuine user preference solely because a test could theoretically be written.
 
 ## Use it with another workflow
 
@@ -406,7 +443,7 @@ trial-feedback entry point, not a claim of effectiveness.
 ## Repository contents
 
 - [`skills/echoback/SKILL.md`](skills/echoback/SKILL.md): recovery protocol, domain checks, and approved-rule behavior.
-- [`skills/echoback/scripts/repair_rules.py`](skills/echoback/scripts/repair_rules.py): local rule storage, file locking, candidate handling, hook context, and `status`/`doctor` diagnostics.
+- [`skills/echoback/scripts/repair_rules.py`](skills/echoback/scripts/repair_rules.py): local rule storage, file locking, candidate handling, hook context, `status`/`doctor` diagnostics, and the read-only `audit` hygiene command.
 - [`skills/echoback/agents/openai.yaml`](skills/echoback/agents/openai.yaml): Skill UI metadata.
 - [`.codex-plugin/plugin.json`](.codex-plugin/plugin.json), [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json), and [`hooks/codex-hooks.json`](hooks/codex-hooks.json): plugin packaging and hooks.
 - [`adapters/`](adapters/README.md): tested WorkBuddy, DSH, and Antigravity adapters sharing `~/.echoback/rules.json`.

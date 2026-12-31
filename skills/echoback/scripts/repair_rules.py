@@ -4369,6 +4369,586 @@ def sync_project(
     }
 
 
+AUDIT_DEFAULT_CANDIDATE_DAYS = 7
+AUDIT_DEFAULT_STALE_DAYS = 90
+AUDIT_DEFAULT_SIMILARITY = 0.85
+AUDIT_DEFAULT_MAX_RULES = 50
+AUDIT_SEVERITY_ORDER = {"warning": 0, "info": 1}
+AUDIT_DAY_MS = 86_400_000
+AUDIT_GUIDANCE = (
+    "Audit is read-only and advisory: findings never approve, merge, disable, dismiss, or delete rules.",
+    "Findings are not approvals: inspect rules with list first, then run explicit approve/disable/delete commands manually only after the user decides.",
+    "Structure-first routing: before saving a rule, check whether tests, lint/type checks, schema, config, hooks, generators, or runtime assertions enforce it more reliably; route mechanical lessons to structure and keep EchoBack rules for recurring judgment preferences.",
+    "Fixed injection budget (2 resident + 3 dynamic), store schema version 1, and the suggested-candidate approval gate are unchanged.",
+)
+
+
+def _validate_audit_days(name: str, value: Any, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise RuleError(f"{name} must be an integer >= {minimum}.")
+    return value
+
+
+def _audit_age_days(timestamp_ms: Optional[int], now_ms: int) -> Optional[int]:
+    if timestamp_ms is None or timestamp_ms > now_ms:
+        return None
+    return (now_ms - timestamp_ms) // AUDIT_DAY_MS
+
+
+def _audit_metadata_issues(rule: Dict[str, Any]) -> List[str]:
+    issues: List[str] = []
+    for key in ("tags", "file_globs"):
+        value = rule.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, list):
+            issues.append(f"{key} is not a list")
+        elif any(not isinstance(item, str) or not _trim_source_whitespace(item) for item in value):
+            issues.append(f"{key} contains non-string or blank entries")
+    if "supersedes" in rule and rule["supersedes"] is not None:
+        value = rule["supersedes"]
+        if not isinstance(value, str) or not _trim_source_whitespace(value):
+            issues.append("supersedes is not a non-empty rule id string or null")
+    if "last_triggered_at" in rule and rule["last_triggered_at"] is not None:
+        value = rule["last_triggered_at"]
+        if (
+            not isinstance(value, str)
+            or not _trim_source_whitespace(value)
+            or _parse_iso_timestamp_ms(value) is None
+        ):
+            issues.append("last_triggered_at is not a valid ISO-8601 timestamp or null")
+    for key in ("created_at", "updated_at"):
+        if _parse_iso_timestamp_ms(rule.get(key)) is None:
+            issues.append(f"{key} is not a valid ISO-8601 timestamp")
+    for key in ("reinforce_count", "hits"):
+        if key in rule and _nonneg_count(rule.get(key)) is None:
+            issues.append(f"{key} is not a non-negative integer-compatible value")
+    return sorted(set(issues))
+
+
+def _audit_similarity_pair(
+    left: Dict[str, Any],
+    right: Dict[str, Any],
+    weights_cache: Dict[str, Tuple[Dict[str, float], float]],
+) -> float:
+    """Same formula as rule_similarity with cached feature weights."""
+
+    def weights(text: str) -> Tuple[Dict[str, float], float]:
+        if text not in weights_cache:
+            weights_cache[text] = _feature_weights(text)
+        return weights_cache[text]
+
+    left_when = _normalize_text(left.get("when"))
+    right_when = _normalize_text(right.get("when"))
+    left_then = _normalize_text(left.get("then"))
+    right_then = _normalize_text(right.get("then"))
+    if not left_then or not right_then:
+        return 0.0
+    if (
+        left_when.casefold() == right_when.casefold()
+        and left_then.casefold() == right_then.casefold()
+    ):
+        return 1.0
+    left_full = f"{left_when} {left_then}".strip()
+    right_full = f"{right_when} {right_then}".strip()
+    full_score = _weighted_similarity(weights(left_full), weights(right_full))
+    then_score = 0.0
+    if left_when != left_then or right_when != right_then:
+        then_score = 0.96 * _weighted_similarity(
+            weights(left_then), weights(right_then)
+        )
+    return min(1.0, max(full_score, then_score))
+
+
+def audit_report(
+    project_start: Optional[str] = None,
+    *,
+    show_all: bool = False,
+    candidate_days: int = AUDIT_DEFAULT_CANDIDATE_DAYS,
+    stale_days: int = AUDIT_DEFAULT_STALE_DAYS,
+    zero_hits_days: Optional[int] = None,
+    similarity: float = AUDIT_DEFAULT_SIMILARITY,
+    max_rules: int = AUDIT_DEFAULT_MAX_RULES,
+    now: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only, deterministic rule hygiene audit.
+
+    Never writes the store, lock files, logs, or legacy migrations. Findings
+    carry rule ids, statuses, counts, and static text only (never rule text).
+    With fixed store contents and --now (or within the same age bucket) the
+    output is byte-stable.
+    """
+    _require_supported_python()
+    candidate_days = _validate_audit_days("candidate-days", candidate_days, 0)
+    stale_days = _validate_audit_days("stale-days", stale_days, 0)
+    if zero_hits_days is None:
+        zero_hits_days = stale_days
+    zero_hits_days = _validate_audit_days("zero-hits-days", zero_hits_days, 0)
+    max_rules = _validate_audit_days("max-rules", max_rules, 1)
+    if (
+        isinstance(similarity, bool)
+        or not isinstance(similarity, (int, float))
+        or not math.isfinite(float(similarity))
+        or not (0.0 < float(similarity) <= 1.0)
+    ):
+        raise RuleError("similarity must be a finite number in (0, 1].")
+    similarity_value = float(similarity)
+    if now is None:
+        now_ms = int(_dt.datetime.now(_dt.timezone.utc).timestamp() * 1000)
+    elif isinstance(now, str) and _trim_source_whitespace(now):
+        parsed_now = _parse_iso_timestamp_ms(now)
+        if parsed_now is None:
+            raise RuleError(f"Invalid ISO-8601 timestamp for --now: {now!r}")
+        now_ms = parsed_now
+    else:
+        raise RuleError("now must be a non-empty ISO-8601 timestamp string or None.")
+
+    path, source = _store_location()
+    store_exists = path.exists()
+    # Read directly without store_path() so legacy-store migration never runs.
+    store = _read_store(path)
+    root = _project_root(project_start)
+    project = project_identity(str(root))
+    allowed_project_ids = set(_project_ids_for_root(root))
+
+    all_rules = sorted(
+        store["rules"],
+        key=lambda r: (
+            str(r.get("id", "")),
+            str(r.get("created_at", "")),
+            str(r.get("updated_at", "")),
+            str(r.get("then", "")),
+        ),
+    )
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for item in all_rules:
+        by_id.setdefault(item["id"], item)
+
+    scoped_rules = [
+        item
+        for item in all_rules
+        if show_all
+        or _rule_applies_to_project(item, allowed_project_ids)
+        or (
+            # A project-scoped rule with blank project_id matches no project at
+            # all; keep it visible to hygiene audit instead of hiding the orphan.
+            _rule_scope(item) == "project"
+            and not _trim_source_whitespace(item.get("project_id", ""))
+        )
+    ]
+
+    findings: List[Dict[str, Any]] = []
+
+    def add_finding(
+        code: str,
+        severity: str,
+        rule_ids: List[str],
+        message: str,
+        suggested_action: str,
+    ) -> None:
+        findings.append(
+            {
+                "code": code,
+                "severity": severity,
+                "rule_ids": sorted(set(str(rid) for rid in rule_ids)),
+                "message": message,
+                "suggested_action": suggested_action,
+            }
+        )
+
+    # 1. Suggested candidate queue pressure (matches suggest_candidate's per-project cap).
+    queue_rules = [
+        item
+        for item in all_rules
+        if item["status"] == "suggested"
+        and _rule_applies_to_project(item, allowed_project_ids)
+    ]
+    queue_ids = [item["id"] for item in queue_rules]
+    if len(queue_rules) >= MAX_SUGGESTED_RULES:
+        add_finding(
+            "candidate_queue_full",
+            "warning",
+            queue_ids,
+            f"Current-project suggested candidate queue is at capacity ({len(queue_rules)}/{MAX_SUGGESTED_RULES}); new hook candidates are capped until older ones are approved or dismissed.",
+            "review_candidates",
+        )
+    elif len(queue_rules) == MAX_SUGGESTED_RULES - 1:
+        add_finding(
+            "candidate_queue_near_limit",
+            "info",
+            queue_ids,
+            f"Current-project suggested candidate queue is near capacity ({len(queue_rules)}/{MAX_SUGGESTED_RULES}); review pending candidates soon.",
+            "review_candidates",
+        )
+
+    # 2. Store size threshold for the audited scope.
+    if len(scoped_rules) > max_rules:
+        add_finding(
+            "rule_count_high",
+            "info",
+            [],
+            f"Audited rule count ({len(scoped_rules)}) exceeds max-rules threshold ({max_rules}); review and prune manually.",
+            "review_rules",
+        )
+
+    # Precompute supersede sets from approved 'on' rules (pure store data, no clock).
+    superseded_by_on_ids = {
+        sup
+        for item in all_rules
+        if item["status"] == "on"
+        for sup in [_rule_supersedes(item)]
+        if sup
+    }
+    signatures: Dict[str, Tuple[Any, ...]] = {}
+    for item in scoped_rules:
+        signatures[item["id"]] = _constraint_signature(
+            item.get("when", ""), item.get("then", "")
+        )
+
+    # 3. Per-rule hygiene checks.
+    for item in scoped_rules:
+        rid = item["id"]
+        status = item["status"]
+        scope = _rule_scope(item)
+
+        if "scope" not in item:
+            add_finding(
+                "legacy_implicit_scope",
+                "info",
+                [rid],
+                "Rule has no explicit scope field and defaults to 'project' on read (legacy record).",
+                "review_scope",
+            )
+
+        if scope == "project":
+            missing_scope_bits: List[str] = []
+            if not _trim_source_whitespace(item.get("project_id", "")):
+                missing_scope_bits.append("project_id")
+            if not _trim_source_whitespace(item.get("project_name", "")):
+                missing_scope_bits.append("project_name")
+            if missing_scope_bits:
+                extra_note = (
+                    " Such a rule matches no project."
+                    if "project_id" in missing_scope_bits
+                    else ""
+                )
+                add_finding(
+                    "scope_project_mismatch",
+                    "warning",
+                    [rid],
+                    f"project-scoped rule has an empty {' and '.join(missing_scope_bits)} field.{extra_note}",
+                    "review_scope",
+                )
+
+        when_empty = not _trim_source_whitespace(item.get("when", ""))
+        if when_empty and status in ("on", "off", "suggested"):
+            add_finding(
+                "missing_when",
+                "warning" if status in ("on", "off") else "info",
+                [rid],
+                f"Rule with status '{status}' has an empty 'when' condition; review and supply a trigger condition before relying on or approving it.",
+                "complete_when",
+            )
+
+        metadata_issues = _audit_metadata_issues(item)
+        if metadata_issues:
+            add_finding(
+                "invalid_metadata",
+                "warning",
+                [rid],
+                "Invalid optional rule metadata: " + "; ".join(metadata_issues) + ".",
+                "review_metadata",
+            )
+
+        raw_tags = item.get("tags")
+        if isinstance(raw_tags, list):
+            canonical_tags = [
+                _canonical_tag(tag)
+                for tag in raw_tags
+                if isinstance(tag, str) and _canonical_tag(tag)
+            ]
+            tag_dupes = len(canonical_tags) - len(set(canonical_tags))
+            if tag_dupes > 0:
+                add_finding(
+                    "duplicate_tags",
+                    "info",
+                    [rid],
+                    f"tags contains {tag_dupes} duplicate canonical tag entr{'y' if tag_dupes == 1 else 'ies'} (repeats or case/synonym collisions).",
+                    "review_tags",
+                )
+
+        raw_globs = item.get("file_globs")
+        if isinstance(raw_globs, list):
+            norm_globs = [
+                _trim_source_whitespace(glob).replace("\\", "/")
+                for glob in raw_globs
+                if isinstance(glob, str) and _trim_source_whitespace(glob)
+            ]
+            glob_dupes = len(norm_globs) - len(set(norm_globs))
+            if glob_dupes > 0:
+                add_finding(
+                    "duplicate_file_globs",
+                    "info",
+                    [rid],
+                    f"file_globs contains {glob_dupes} duplicate pattern(s) after slash normalization.",
+                    "review_file_globs",
+                )
+            dot_globs = sum(1 for pattern in norm_globs if pattern.startswith("./"))
+            if dot_globs and status in ("on", "suggested"):
+                add_finding(
+                    "unmatchable_file_glob",
+                    "warning",
+                    [rid],
+                    f"{dot_globs} file_globs pattern(s) start with './', which never match normalized project-relative paths during retrieval.",
+                    "review_file_globs",
+                )
+
+        supersedes = _rule_supersedes(item)
+        if supersedes:
+            if supersedes == rid:
+                add_finding(
+                    "self_supersedes",
+                    "warning",
+                    [rid],
+                    "Rule supersedes itself; this hides the rule from retrieval and sync without replacing it.",
+                    "review_supersedes",
+                )
+            else:
+                target = by_id.get(supersedes)
+                if target is None:
+                    add_finding(
+                        "broken_supersedes",
+                        "warning",
+                        [rid],
+                        "supersedes target rule id does not exist in the store (missing or deleted).",
+                        "review_supersedes",
+                    )
+                elif target["status"] != "on":
+                    add_finding(
+                        "inactive_supersedes_target",
+                        "info",
+                        [rid, target["id"]],
+                        f"supersedes target has status '{target['status']}' instead of 'on'; superseding an inactive target has no retrieval effect.",
+                        "review_supersedes",
+                    )
+                elif not _rule_applies_to_project(target, allowed_project_ids):
+                    add_finding(
+                        "inapplicable_supersedes_target",
+                        "warning",
+                        [rid, target["id"]],
+                        "supersedes target is an active project-scoped rule belonging to another project; it is not suppressed in its own project.",
+                        "review_supersedes",
+                    )
+                elif _rule_scope(target) == "global" and scope == "project":
+                    add_finding(
+                        "partial_supersedes_scope",
+                        "info",
+                        [rid, target["id"]],
+                        "A project-scoped rule supersedes a global rule; the global target remains active outside this project.",
+                        "review_supersedes",
+                    )
+
+        if status == "on" and rid not in superseded_by_on_ids:
+            always_note = (
+                " Rule is marked always=true (red-line resident); rare red-line coverage may be intentional."
+                if _rule_always(item)
+                else ""
+            )
+            last_raw = _rule_last_triggered_at(item)
+            last_ms = (
+                _parse_iso_timestamp_ms(last_raw) if last_raw is not None else None
+            )
+            last_age = _audit_age_days(last_ms, now_ms)
+            if last_raw is not None and last_age is not None and last_age >= stale_days:
+                add_finding(
+                    "stale_active_rule",
+                    "info",
+                    [rid],
+                    f"Active rule was last triggered {last_age} days ago (stale-days threshold {stale_days}).{always_note}",
+                    "review_disable",
+                )
+            created_ms = _parse_iso_timestamp_ms(item.get("created_at"))
+            created_age = _audit_age_days(created_ms, now_ms)
+            no_recent_trigger = last_age is None or last_age >= zero_hits_days
+            if (
+                _rule_hits(item) == 0
+                and no_recent_trigger
+                and created_age is not None
+                and created_age >= zero_hits_days
+            ):
+                add_finding(
+                    "never_triggered_active",
+                    "info",
+                    [rid],
+                    f"Active rule has 0 recorded injection hits and is {created_age} days old (zero-hits threshold {zero_hits_days}) with no recent trigger.{always_note}",
+                    "review_disable",
+                )
+
+        if status == "suggested":
+            created_ms = _parse_iso_timestamp_ms(item.get("created_at"))
+            created_age = _audit_age_days(created_ms, now_ms)
+            if (
+                created_age is not None
+                and created_age >= candidate_days
+            ):
+                add_finding(
+                    "stale_candidate",
+                    "info",
+                    [rid],
+                    f"Suggested candidate has been pending since creation for {created_age} days (candidate-days threshold {candidate_days}).",
+                    "review_candidates",
+                )
+
+    # 4. Exact and near-duplicate detection among on/suggested rules in scope.
+    dup_pool = [
+        item for item in scoped_rules if item["status"] in ("on", "suggested")
+    ]
+    weights_cache: Dict[str, Tuple[Dict[str, float], float]] = {}
+    for i, left in enumerate(dup_pool):
+        for right in dup_pool[i + 1:]:
+            if not _trim_source_whitespace(left.get("then", "")) or not _trim_source_whitespace(right.get("then", "")):
+                continue
+            exact = (
+                _normalize_text(left.get("when")).casefold()
+                == _normalize_text(right.get("when")).casefold()
+                and _normalize_text(left.get("then")).casefold()
+                == _normalize_text(right.get("then")).casefold()
+            )
+            if exact:
+                add_finding(
+                    "duplicate_rules",
+                    "warning",
+                    [left["id"], right["id"]],
+                    f"Exact duplicate rules with matching normalized when/then (statuses {left['status']} and {right['status']}); review and merge manually.",
+                    "review_merge",
+                )
+                continue
+            sig_same = signatures[left["id"]] == signatures[right["id"]]
+            if not sig_same:
+                continue
+            sim = _audit_similarity_pair(left, right, weights_cache)
+            same_rule_kind = sim >= 0.9  # combined with sig_same == _same_rule_kind
+            if sim >= similarity_value or same_rule_kind:
+                add_finding(
+                    "near_duplicate_rules",
+                    "info",
+                    [left["id"], right["id"]],
+                    f"Near-duplicate rules with matching constraint signature (similarity {sim:.3f}, statuses {left['status']} and {right['status']}); review before merging.",
+                    "review_merge",
+                )
+
+    findings.sort(
+        key=lambda f: (
+            AUDIT_SEVERITY_ORDER.get(f["severity"], 99),
+            f["code"],
+            f["rule_ids"],
+            f["message"],
+        )
+    )
+    by_code: Dict[str, int] = {}
+    by_severity = {"warning": 0, "info": 0}
+    for item in findings:
+        by_code[item["code"]] = by_code.get(item["code"], 0) + 1
+        by_severity[item["severity"]] = by_severity.get(item["severity"], 0) + 1
+
+    return {
+        "ok": True,
+        "project": {
+            "id": str(project["id"]),
+            "name": project["name"],
+            "path": str(root),
+        },
+        "store": {
+            "path": str(path),
+            "source": source,
+            "exists": store_exists,
+        },
+        "show_all": bool(show_all),
+        "thresholds": {
+            "candidate_days": candidate_days,
+            "stale_days": stale_days,
+            "zero_hits_days": zero_hits_days,
+            "similarity": similarity_value,
+            "max_rules": max_rules,
+        },
+        "summary": {
+            "total": len(scoped_rules),
+            "store_total": len(all_rules),
+            "counts": _count_rules(scoped_rules),
+            "scopes": {
+                scope: sum(1 for item in scoped_rules if _rule_scope(item) == scope)
+                for scope in SCOPES
+            },
+            "findings": len(findings),
+            "by_severity": by_severity,
+            "by_code": {code: by_code[code] for code in sorted(by_code)},
+        },
+        "findings": findings,
+        "guidance": list(AUDIT_GUIDANCE),
+    }
+
+
+def format_audit_report(report: Dict[str, Any]) -> str:
+    """Render an audit report as plain text without rule bodies or ANSI codes."""
+    project = report["project"]
+    store = report["store"]
+    summary = report["summary"]
+    counts = summary["counts"]
+    thresholds = report["thresholds"]
+    scope_label = (
+        "all projects (--all)"
+        if report.get("show_all")
+        else "current project (project + global applicable rules)"
+    )
+    lines = [
+        "EchoBack rule hygiene audit (read-only, advisory)",
+        f"Project: {project['name']} ({project['id']}) path={project['path']}",
+        f"Scope: {scope_label}",
+        (
+            f"Store: {store['path']} (source={store['source']}, "
+            f"exists={'yes' if store['exists'] else 'no'})"
+        ),
+        (
+            "Thresholds: "
+            f"candidate-days={thresholds['candidate_days']}, "
+            f"stale-days={thresholds['stale_days']}, "
+            f"zero-hits-days={thresholds['zero_hits_days']}, "
+            f"similarity={thresholds['similarity']}, "
+            f"max-rules={thresholds['max_rules']}"
+        ),
+        (
+            f"Rules audited: {summary['total']} of {summary['store_total']} in store "
+            f"(on={counts['on']}, suggested={counts['suggested']}, "
+            f"off={counts['off']}, dismissed={counts['dismissed']})"
+        ),
+        (
+            f"Findings: {summary['findings']} "
+            f"(warning={summary['by_severity']['warning']}, "
+            f"info={summary['by_severity']['info']})"
+        ),
+    ]
+    findings = report["findings"]
+    if findings:
+        lines.append("")
+        for item in findings:
+            rule_label = (
+                ", ".join(item["rule_ids"]) if item["rule_ids"] else "(store-wide)"
+            )
+            lines.append(
+                f"  [{item['severity']}] {item['code']} | rules: {rule_label}"
+            )
+            lines.append(f"      {item['message']}")
+            lines.append(
+                f"      Suggested manual follow-up (not executed): {item['suggested_action']}"
+            )
+    else:
+        lines.extend(["", "No hygiene findings in the audited scope."])
+    lines.append("")
+    lines.append("Guidance:")
+    lines.extend(f"  - {note}" for note in report["guidance"])
+    return "\n".join(lines) + "\n"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Manage local, project/global-scoped, user-approved EchoBack rules."
@@ -4584,6 +5164,71 @@ def build_parser() -> argparse.ArgumentParser:
         help="context file path; rules with matching file_globs take priority slots (repeatable)",
     )
 
+    audit = subparsers.add_parser(
+        "audit",
+        help="read-only rule hygiene audit (reports findings without changing rules)",
+    )
+    audit.add_argument(
+        "--project", default="", help="project path (default: current directory)"
+    )
+    audit.add_argument(
+        "--all",
+        action="store_true",
+        help="audit rules for every project (default: rules applicable to current project)",
+    )
+    audit.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON instead of human-readable text",
+    )
+    audit.add_argument(
+        "--candidate-days",
+        type=int,
+        default=AUDIT_DEFAULT_CANDIDATE_DAYS,
+        help="minimum age in days before flagging pending suggested candidates (default: 7)",
+    )
+    audit.add_argument(
+        "--stale-days",
+        type=int,
+        default=AUDIT_DEFAULT_STALE_DAYS,
+        help=(
+            "minimum days since last_triggered_at before flagging an active rule "
+            "(default: 90; missing last_triggered_at is never treated as stale)"
+        ),
+    )
+    audit.add_argument(
+        "--zero-hits-days",
+        type=int,
+        default=None,
+        help="minimum age in days for zero-hit active rules (default: same as --stale-days)",
+    )
+    audit.add_argument(
+        "--similarity",
+        type=float,
+        default=AUDIT_DEFAULT_SIMILARITY,
+        help=(
+            "near-duplicate similarity threshold in (0, 1] (default: 0.85; "
+            "constraint signatures must also match)"
+        ),
+    )
+    audit.add_argument(
+        "--max-rules",
+        type=int,
+        default=AUDIT_DEFAULT_MAX_RULES,
+        help=(
+            "audited rule count above which a size review finding is reported "
+            f"(default: {AUDIT_DEFAULT_MAX_RULES}, minimum 1)"
+        ),
+    )
+    audit.add_argument(
+        "--now",
+        default=None,
+        help=(
+            "ISO-8601 reference time for age checks (default: current UTC time); "
+            "set for byte-stable reproducible output"
+        ),
+    )
+
     subparsers.add_parser("hook-session-start", help="emit Codex/Claude SessionStart JSON")
     subparsers.add_parser("hook-user-prompt", help="detect rework signals and emit prompt context")
     return parser
@@ -4695,9 +5340,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                 tags=args.tag,
                 files=args.file,
             )
+        elif args.command == "audit":
+            result = audit_report(
+                project,
+                show_all=args.all,
+                candidate_days=args.candidate_days,
+                stale_days=args.stale_days,
+                zero_hits_days=args.zero_hits_days,
+                similarity=args.similarity,
+                max_rules=args.max_rules,
+                now=args.now,
+            )
         else:
             raise RuleError(f"Unknown command: {args.command}")
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.command == "audit" and not args.json:
+            print(format_audit_report(result), end="")
+        else:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
         if args.command == "doctor" and not result["ok"]:
             return 1
         return 0

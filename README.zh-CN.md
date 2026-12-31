@@ -247,6 +247,7 @@ $RULES = "C:\absolute\path\to\skills\echoback\scripts\repair_rules.py"
 | --- | --- |
 | 查看当前项目与规则库摘要 | `python "$RULES" status` |
 | 运行安装诊断 | `python "$RULES" doctor` |
+| 运行只读规则卫生审计（人类可读或 `--json`） | `python "$RULES" audit [--all] [--json] [--candidate-days N] [--stale-days N] [--zero-hits-days N] [--similarity FLOAT] [--max-rules N] [--now ISO8601]` |
 | 查看当前项目规则 | `python "$RULES" list` |
 | 查看所有项目规则 | `python "$RULES" list --all` |
 | 保存一条已明确批准的规则 | `python "$RULES" add --when "返工涉及报告章节" --then "保留已核实证据，只修改有缺陷的章节" [--scope project\|global] [--always]` |
@@ -274,6 +275,42 @@ $RULES = "C:\absolute\path\to\skills\echoback\scripts\repair_rules.py"
 - 候选使用 `approve` 或 `dismiss`。`approve --scope global`（或 `--global`）可把候选提升为 `global` 作用域；`approve <id> --when ... --then ...` 可在生效前补全或修正候选。`disable` 和 `enable` 只用于已批准规则，不用于 `suggested` 或 `dismissed` 候选。`add` 不会删除或忽略其它 suggested 候选。
 - `delete` 必须带 `--yes`；只有用户明确确认删除后才能传入。
 - 被禁用、忽略或删除的规则不会自动复活。
+- 提议 `add` 或批准候选前，先过**结构优先路由门**（见下）。`audit` 发现项仅供参考——发现不等于批准，绝不因 finding 自动改动规则。
+
+### 规则卫生审计（`audit`）
+
+`audit` 是针对本地 JSON 规则库的确定性、只读卫生审计，补充 `status`（计数）与 `doctor`（安装诊断）。它不写规则或任何文件、不获取写锁也不创建 lock 文件、不写 `injection.log`/`session-mutes.json`，也不触发旧路径规则库迁移。规则库 schema `version: 1`、已存规则字段和 2 常驻 + 3 动态预算均不变。
+
+默认输出人类可读文本；`--json` 返回 `ok`、`project`、`store`、`show_all`、`thresholds`、`summary`（`total`/`store_total`/`counts`/`scopes`/`findings`/`by_severity`/`by_code`）、`findings`、`guidance`。每条 finding 包含 `code`、`severity`（`warning` 或 `info`）、`rule_ids`、`message` 和符号化的 `suggested_action`（如 `review_merge`、`review_disable`、`review_candidates`、`complete_when`、`review_supersedes`、`review_scope`、`review_tags`、`review_file_globs`、`review_metadata`、`review_rules`），不包含原始 `when`/`then` 正文，也不包含可直接执行的写命令。
+
+默认审计适用于当前项目的规则（项目级 + `global`）；`--all` 审计所有项目：
+
+| 方面 | Finding 代码 | 说明 |
+| --- | --- | --- |
+| 候选积压与队列压力 | `candidate_queue_full`、`candidate_queue_near_limit`、`stale_candidate` | 当前项目可用 `suggested` 队列达到 5/5（`warning`）或 4/5（`info`）；自 `created_at` 起未处理天数 >= `--candidate-days`（默认 7） |
+| 疑似低效已批准规则 | `never_triggered_active`、`stale_active_rule` | `hits == 0` 且无近期触发（`--zero-hits-days`，默认等于 `--stale-days` = 90），或 `last_triggered_at` 距参考时间 >= `--stale-days`。缺失/null 的 `last_triggered_at` 不算 stale；被其它 `on` 规则取代而处于 shadow 状态的 `on` 规则跳过；`always` 红线只给带提醒的 `info` |
+| 重复 | `duplicate_rules`、`near_duplicate_rules` | 归一化 `when`/`then` 完全相同，或 `rule_similarity` >= `--similarity`（默认 0.85）/满足 `_same_rule_kind`，且 `_constraint_signature` 相同（否定词/数量/名称/方向签名避免把相反规则误判为重复）。只比较 `on` 与 `suggested`；只给合并建议，绝不自动合并 |
+| `supersedes` 链接 | `broken_supersedes`、`self_supersedes`、`inactive_supersedes_target`、`inapplicable_supersedes_target`、`partial_supersedes_scope` | 目标不存在/已删除、自我取代、目标是 `off`/`suggested`/`dismissed`、目标属于其它项目、项目级规则只能部分压制 `global` 目标 |
+| 结构与作用域卫生 | `missing_when`、`legacy_implicit_scope`、`scope_project_mismatch`、`invalid_metadata` | `when` 为空（已批准规则 `warning`，`suggested` 为 `info`）、旧记录缺 `scope` 字段（读取按 `project` 兼容但绝不回写）、`project` 规则 `project_id`/`project_name` 为空（`project_id` 为空的孤儿规则不匹配任何项目，不加 `--all` 也纳入审计）、可选元数据非法（时间戳无法解析、列表类型错误、负数计数等） |
+| 标签、glob 与规模 | `duplicate_tags`、`duplicate_file_globs`、`unmatchable_file_glob`、`rule_count_high` | 归一化后重复/同义词标签、斜杠归一化后重复的 glob、以 `./` 开头无法命中归一化相对路径的 glob、审计规则数 > `--max-rules`（默认 50，最小 1） |
+
+阈值 `--candidate-days`、`--stale-days`、`--zero-hits-days` 为非负整数天（向下取整，0 表示标记所有非未来记录）；`--similarity` 须在 `(0, 1]`；`--max-rules` >= 1；`--now` 接受 ISO-8601 时间作为年龄参考，用于逐字节可复现输出（不传 `--now` 时，因只使用库内时间戳与整数 `age_days`，同一时间段桶内输出同样稳定）。参数非法或规则库损坏/版本不支持时退出码非 0；只要审计正常执行，**即使有 finding 也退出 0**，不会因为有发现导致 CI 失败。与 `doctor` 一样，诊断不输出规则正文。
+
+**发现不等于批准。** 先用 `list` 查看规则；只有用户明确确认后才手动执行 `approve`、`dismiss`、`disable` 或 `delete --yes`。EchoBack 绝不自动合并、禁用、忽略或删除规则。
+
+### 显式 reflect 模式与结构优先路由（skill 工作流）
+
+这两项工作流只存在于 `SKILL.md` 层：**不加新 hook、不跑后台任务、不起子代理、不新增模型调用、不加新的写库 CLI、不改 schema**，只使用当前用户请求所在轮次和已有的 `list`/`add`/`approve`/`dismiss` 命令。
+
+- **显式 `reflect` 候选工作流（仅用户显式触发）：**只有用户明确说“复盘一下可复用规则”或“reflect EchoBack”等才进入；绝不在会话结束自动运行、不由 hook 触发。只读当前会话上下文并运行 `list` 去重（不读其它会话文件或 transcript，不扫描宿主历史目录，不把原文写入规则或落盘）。候选来源仅限本次会话的明确用户偏好、用户确认的决策及其理由、用户认可的可复用代码库/工具注意点；跳过琐事、一次性修正、已被覆盖项，以及用户未要求复活的 `off`/`dismissed`/已删除匹配规则。
+- **耐久性测试与上限：**每条草案须通过耐久性测试（“另一个任务也会用到吗”），一次最多提出 **3 条**（0 条也可以，不凑数），并展示非空 `when`、`then`、建议 `scope`（默认 `project`）、可选 `--tag`/`--file-glob`/`--supersedes`、匹配的已有 `suggested` id（若有）以及结构优先路由结论。
+- **批准门（保持严格）：**所有草案放在一次汇总里交用户明确决定。**批准前零持久化**——未批准的草案只留在对话里，绝不写入 `rules.json` 或项目配置。用户批准后才且只对被批准项调用已有命令：新规则用 `add`（生成 `on`，因此必须批准后执行），已有 `suggested` 候选用 `approve <id>`（`when` 为空时用 `approve --when ...` 补全）。未被用户选中的 `suggested` 候选绝不擅自批准或忽略。用户当前指令仍永远优先于已存规则。
+- **结构优先路由门（统一用于 reflect、候选批准和 audit 复核）：**在把一条经验写成规则前，先问：能否由**测试、lint/类型检查、schema、配置、hook、生成器或运行时断言**更可靠地强制？若能，先给出具体落点（文件/命令/检查）并优先走结构改造，不要把同一内容同时写进 EchoBack；**绝不**自动改项目配置或安装 lint。四级分流：
+  - 偶发/一次性事件 → 不记；
+  - 机械规则 → 测试 / lint / 类型检查 / schema / 配置 / hook / 生成器 / 运行时断言；
+  - 系统性问题 → 项目文档或架构改动；
+  - 重复发生的判断型偏好 → EchoBack 规则候选。
+  当结构化不合理、成本明显失衡，或用户明确希望保留提醒时，可以作为 **fallback 规则**提出，并在批准时向用户说明原因。这个门是判断型提示，不是确定性拦截——绝不能因为“理论上能写测试”就拒绝记录用户真实的判断型偏好。
 
 ## 与已有工作流配合
 
@@ -362,7 +399,7 @@ B 阶段行为：
 ## 仓库内容
 
 - [`skills/echoback/SKILL.md`](skills/echoback/SKILL.md)：恢复协议、领域检查和已批准规则行为。
-- [`skills/echoback/scripts/repair_rules.py`](skills/echoback/scripts/repair_rules.py)：本地规则存储、文件锁、候选处理、hook 上下文，以及 `status`/`doctor` 诊断。
+- [`skills/echoback/scripts/repair_rules.py`](skills/echoback/scripts/repair_rules.py)：本地规则存储、文件锁、候选处理、hook 上下文、`status`/`doctor` 诊断，以及只读 `audit` 卫生审计命令。
 - [`skills/echoback/agents/openai.yaml`](skills/echoback/agents/openai.yaml)：Skill UI 元数据。
 - [`.codex-plugin/plugin.json`](.codex-plugin/plugin.json)、[`.claude-plugin/plugin.json`](.claude-plugin/plugin.json) 和 [`hooks/codex-hooks.json`](hooks/codex-hooks.json)：插件包装与 hook。
 - [`adapters/`](adapters/README.md)：已实测的 WorkBuddy、DSH、Antigravity 适配包，共用 `~/.echoback/rules.json`。
