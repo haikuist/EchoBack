@@ -709,10 +709,19 @@ def _project_id_from_canonical(canonical: str) -> str:
 def _project_ids_for_root(root: Path) -> List[str]:
     """Return accepted project ids for read matching.
 
-    The first id is the current canonical id (case-folded on Windows and
-    macOS). On macOS the pre-casefold id is still accepted so rules written
-    before the macOS case-fold fix remain visible after upgrade.
+    The root is resolved first so alias paths (symlinks, Windows 8.3
+    short names, junctions) yield the same ids as `project_ids`, which
+    resolves via `_project_root`. The first id is the current canonical
+    id (case-folded on Windows and macOS). On macOS the pre-casefold id
+    is still accepted so rules written before the macOS case-fold fix
+    remain visible after upgrade.
     """
+    resolve = getattr(root, "resolve", None)
+    if resolve is not None:
+        try:
+            root = resolve()
+        except OSError:
+            pass
     base = str(root).replace("\\", "/").rstrip("/")
     folded = base.casefold() if (os.name == "nt" or sys.platform == "darwin") else base
     ids = [_project_id_from_canonical(folded)]
