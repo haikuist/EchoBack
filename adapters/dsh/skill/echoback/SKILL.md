@@ -258,7 +258,7 @@ directory and run from the current project root with Python 3.12-3.13 (minimum 3
   of blocking (never echoing raw secrets), and `--dry-run` prints a redacted
   planned diff without writing or migrating the store. Global rules are
   projected unless `--project-only` is given; `supersedes` is resolved only
-  among applicable rules, and multi-target writes roll back on failure.
+  among applicable rules, and multi-target writes roll back on failure. **Consent required:** `sync` writes into the user-owned instruction files above, so before running it, first show the user the planned changes (a `--dry-run` preview is fine) and proceed only with their explicit consent.
 - Use `retrieve [--project PATH] [--prompt TEXT] [--file PATH]...
   [--command SHELL] [--tag TAG]... [--session ID] [--no-record] [--dry-run]`
   (alias `inject`) to preview the hybrid injection decision (up to two
