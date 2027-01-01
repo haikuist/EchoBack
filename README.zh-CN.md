@@ -20,8 +20,8 @@ EchoBack 是套在模型外面的 harness，不是往链路里再塞一个模型
 
 ### 审批门就是设计本身
 
-- **不会自己生效。**检测到的返工候选只保存为 `suggested`，在你明确批准前始终不生效。被忽略、禁用或删除的规则不会自己复活。
-- **注入有上限。**混合预算为 8 条：会话开始最多 2 条常驻项目规则，每轮任务最多 6 条动态检索规则；零命中的动态槽位保持为空。已批准的文本不会膨胀成没有边界的记忆堆。
+- **按风险分级生效。**默认 `tiered` 模式下，低风险返工候选自动生效并写入 `approval.log`；高风险候选保持 `suggested`，等你明确批准。`all` 恢复全部批准，`auto` 全部自动生效。被忽略、禁用或删除的规则不会自己复活。
+- **注入有上限。**默认混合预算为 8 条：会话开始最多 2 条常驻项目规则，每轮任务最多 6 条动态检索规则；可在 `config.json` 把 `injection_budget` 设为 3、5、8 或 0（动态不限，常驻仍最多 2 条）。零命中的动态槽位保持为空。已批准的文本不会膨胀成没有边界的记忆堆。
 - **当前指令永远优先。**如果已保存的规则和你刚说的事冲突，Agent 必须披露冲突，并询问是否停用旧规则。
 - **确定性、可审计、不调额外模型。**助手只用 Python 标准库和本地文件；写入、合并、检索规则都不调用 LLM。每条规则都有状态和来源，可以用 `list` 查看，再禁用或删除。
 
@@ -59,7 +59,7 @@ EchoBack 旨在让模型：
 
 它不会让所有模型拥有相同能力，也不能替代领域工具、权限或宿主环境已有的审批规则。它不是影视、图片、写作、编程或研究的生产工作流。
 
-EchoBack 主要是一个会话内的反馈修复协议。可选规则层把带 `project`（默认）或 `global` 作用域的规则文本保存在本机。只有用户明确批准的规则才会生效。B 阶段可以先把候选文本以 `suggested` 状态保存，但候选不会生效。助手不会抓取原始对话转录、更新模型权重或自行学习。
+EchoBack 主要是一个会话内的反馈修复协议。可选规则层把带 `project`（默认）或 `global` 作用域的规则文本保存在本机。规则可由用户明确批准后生效，也可在配置的 `approval_mode`（默认 `tiered`）允许时由低风险候选自动生效；高风险的 `suggested` 候选不会生效。助手不会抓取原始对话转录、更新模型权重或自行学习。
 
 ## 一个安装包
 
@@ -277,6 +277,20 @@ $RULES = "C:\absolute\path\to\skills\echoback\scripts\repair_rules.py"
 - 被禁用、忽略或删除的规则不会自动复活。
 - 提议 `add` 或批准候选前，先过**结构优先路由门**（见下）。`audit` 发现项仅供参考——发现不等于批准，绝不因 finding 自动改动规则。
 
+### 批准策略、风险分级与本地设置
+
+`config.json` 与 `rules.json` 位于同一目录（默认 `~/.echoback/config.json`），只包含以下五个字段：
+
+| 字段 | 取值 | 默认值 |
+| --- | --- | --- |
+| `approval_mode` | `all`、`tiered`、`auto` | `tiered` |
+| `candidate_capture` | 布尔值（`false` 关闭自动提炼候选） | `true` |
+| `injection_budget` | `3`、`5`、`8`、`0`（0 表示动态不限） | `8` |
+| `audit_reminder` | `off`、`weekly`、`monthly` | `off` |
+| `default_scope` | `project`、`global` | `project` |
+
+配置文件缺失或字段非法时逐字段回退默认值，绝不中断注入。每条新规则记录 `risk`：只有作用域为 `project`、`always` 为 false、没有 `file_globs` 与 `supersedes`，且 `then` 不含 `不要`、`禁止`、`never`、`don't`、`do not`、`must not`（大小写不敏感）时才是 `low`，否则为 `high`；缺字段的旧规则按 `high`。`tiered` 模式下 low 候选直接生效，并在 `injection.log` 同目录的 `approval.log` 追加一条 JSON 审计记录；high 候选保持 `suggested`。`auto` 模式全部自动生效并同样记入 `approval.log`；`all` 保持旧行为。自动生效的候选可用现有 `mute` 或 `dismiss` 撤销。`injection_budget` 覆盖动态上限（常驻最多 2 条；动态 = 预算 - 2；`0` 时动态不限）。在浏览器打开仓库根目录的 `settings.html` 即可在本地编辑这五个字段：支持文件系统 API 时直接读写，否则生成 JSON 供复制或下载保存；页面中文为主、英文小字，无外部资源。
+
 ### 规则卫生审计（`audit`）
 
 `audit` 是针对本地 JSON 规则库的确定性、只读卫生审计，补充 `status`（计数）与 `doctor`（安装诊断）。它不写规则或任何文件、不获取写锁也不创建 lock 文件、不写 `injection.log`/`session-mutes.json`，也不触发旧路径规则库迁移。规则库 schema `version: 1`、已存规则字段和 2 常驻 + 6 动态预算均不变。
@@ -303,8 +317,8 @@ $RULES = "C:\absolute\path\to\skills\echoback\scripts\repair_rules.py"
 这两项工作流只存在于 `SKILL.md` 层：**不加新 hook、不跑后台任务、不起子代理、不新增模型调用、不加新的写库 CLI、不改 schema**，只使用当前用户请求所在轮次和已有的 `list`/`add`/`approve`/`dismiss` 命令。
 
 - **显式 `reflect` 候选工作流（仅用户显式触发）：**只有用户明确说“复盘一下可复用规则”或“reflect EchoBack”等才进入；绝不在会话结束自动运行、不由 hook 触发。只读当前会话上下文，并通过 skill 目录内 helper 的绝对路径运行 `list` 去重（先设 `RULES="/absolute/path/to/skills/echoback/scripts/repair_rules.py"`，在项目根执行 `python "$RULES" list --project .`，绝不从普通项目根直接跑相对路径 `scripts/repair_rules.py`；不读其它会话文件或 transcript，不扫描宿主历史目录，不把 transcript 原文或任何逐字引语写入规则或落盘，只写提炼改写后的 `when`/`then`）。候选来源仅限本次会话的明确用户偏好、用户确认的决策及其理由、用户认可的可复用代码库/工具注意点；跳过琐事、一次性修正、已被覆盖项，以及用户未要求复活的 `off`/`dismissed`/已删除匹配规则。
-- **耐久性测试与上限：**每条草案须通过耐久性测试（“另一个任务也会用到吗”），一次最多提出 **3 条**（0 条也可以，不凑数），并展示非空 `when`、`then`、建议 `scope`（默认 `project`）、明确的 `always` 值（默认 `false`）、可选 `--tag`/`--file-glob`/`--supersedes`、匹配的已有 `suggested` id（若有）以及结构优先路由结论。
-- **批准门（保持严格）：**所有草案放在一次汇总里交用户明确决定。**批准前零持久化**——未批准的草案只留在对话里，绝不写入 `rules.json` 或项目配置。用户批准后才且只对被批准项通过 `python "$RULES"` 调用已有命令：新规则用 `add`（生成 `on`，因此必须批准后执行），已有 `suggested` 候选用 `approve <id>`（`when` 为空时用 `approve --when ...` 补全）。只有草案中明确展示了 `always: true` 且用户确认时才传 `--always`（`add` 或 `approve` 皆同）。未被用户选中的 `suggested` 候选绝不擅自批准或忽略。用户当前指令仍永远优先于已存规则。
+- **耐久性测试与上限：**每条草案须通过耐久性测试（“另一个任务也会用到吗”），一次最多提出 **3 条**（0 条也可以，不凑数），并展示非空 `when`、`then`、建议 `scope`（默认 `project`）、明确的 `always` 值（默认 `false`）、按上述固定规则得到的 `risk`（`low`/`high`）与在当前 `approval_mode` 下的去向（`auto-approved` / `awaiting approval`）、可选 `--tag`/`--file-glob`/`--supersedes`、匹配的已有 `suggested` id（若有）以及结构优先路由结论。
+- **批准门：**所有草案放在一次汇总里展示，并标明 `risk` 与去向（`auto-approved` / `awaiting approval`）。对等待批准的草案，**批准前零持久化**——未批准的草案只留在对话里，直到用户选择批准或拒绝。自动批准草案（tiered 低风险或 `auto`）仅在汇总展示后通过 `python "$RULES" suggest --when "..." --then "..." [--scope project|global]` 写入，以保证 risk 与 `approval.log` 为准；等待批准的项仅在用户明确批准后通过 `python "$RULES"` 调用已有命令写入：新规则用 `add`（生成 `on`），已有 `suggested` 候选用 `approve <id>`（`when` 为空时用 `approve --when ...` 补全）。只有草案中明确展示了 `always: true` 且用户确认时才传 `--always`（`add` 或 `approve` 皆同）。未被用户选中的 `suggested` 候选绝不擅自批准或忽略。用户当前指令仍永远优先于已存规则。
 - **结构优先路由门（统一用于 reflect、候选批准和 audit 复核）：**在把一条经验写成规则前，先问：能否由**测试、lint/类型检查、schema、配置、hook、生成器或运行时断言**更可靠地强制？若能，先给出具体落点（文件/命令/检查）并优先走结构改造，不要把同一内容同时写进 EchoBack；**绝不**自动改项目配置或安装 lint。四级分流：
   - 偶发/一次性事件 → 不记；
   - 机械规则 → 测试 / lint / 类型检查 / schema / 配置 / hook / 生成器 / 运行时断言；
@@ -352,14 +366,14 @@ echoback 判断最小修复范围，然后返回写作工作流执行并验证�
 B 阶段行为：
 
 - `UserPromptSubmit` hook 监听已支持的返工信号和规则线索（Python 与 DSH 镜像一致）；疑问句、一次性编辑、自我纠错与日常闲聊按子句过滤（选项疑问句与带确认/征求意见尾巴的疑问句整块过滤，含 `中不中`/`妥不妥` 等方言尾巴与 `yeah` 等英文短尾巴；一次性背景仍保留 `改成 ...`/`change it to ...` 等具体指令子句）。零活跃规则时 SessionStart 注入捕获引导；强返工信号未能提取候选时仍会给出捕获提示，除非整句是纯疑问或纯一次性编辑。不是每条返工提示都会生成候选。
-- 检测到的候选保存为 `suggested`，批准前绝不生效。
-- 完成修复后，Agent 应询问一次是否批准或忽略候选，不应打断当前修复来询问。
-- 每个项目最多同时保存 5 条 `suggested` 候选。
+- 检测到的候选按固定规则标记 `risk: low/high`（见批准策略一节）。默认 `tiered` 下，低风险候选直接变为 `on` 并写入 `approval.log`，高风险保持 `suggested`；提示上下文会同时标明 `auto-approved` 或 `awaiting approval` 及风险。
+- 完成修复后，Agent 应对 `awaiting approval` 候选询问一次是否批准或忽略，不应打断当前修复来询问。
+- 每个项目最多同时保存 5 条 `suggested` 候选（自动生效候选不占此队列）。
 - 会话开始最多填充 2 条常驻槽位，仅限 `scope=project` 的 `on` 规则，优先 `always`，其次 `reinforce_count` 最高；`global` 规则永不常驻。
-- 每轮任务或文件/工具上下文变化时最多动态检索 3 条已批准 `on` 规则（项目级或 `global`），只用本地确定性信号：文件路径/通配符、提示词/命令关键词、显式或推断的任务类型标签。硬过滤排除未生效、未批准、静音、被取代、屏蔽、冷却、越界和零命中规则。排序优先级为路径/工具精确命中、关键词命中数、历史印证（`reinforce_count`、最近触发时间、`hits`）。零命中的动态槽位保持为空，绝不凑数。
+- 每轮任务或文件/工具上下文变化时默认最多动态检索 6 条已批准 `on` 规则（或按 `injection_budget` 减 2，项目级或 `global`），只用本地确定性信号：文件路径/通配符、提示词/命令关键词、显式或推断的任务类型标签。硬过滤排除未生效、未批准、静音、被取代、屏蔽、冷却、越界和零命中规则。排序优先级为路径/工具精确命中、关键词命中数、历史印证（`reinforce_count`、最近触发时间、`hits`）。零命中的动态槽位保持为空，绝不凑数。
 - 纯探索/闲聊/只读问答和显式一次性覆盖（如“这次临时跳过测试”“这次用 Jest 不用 Vitest”）会跳过动态检索。每次注入头部固定包含 `若与用户当前显式指令冲突，以当前指令为准。`。
 - 可选规则元数据：`tags`、`file_globs`、`supersedes`（本条规则取代的规则 ID）与 `last_triggered_at`；缺少这些字段的旧规则按空列表与 null 兜底。
-- 规则带有证据元数据：`seen_count` 记录重复触发次数（重复命中候选时递增；已生效规则在返工提示中命中时递增，并刷新 `updated_at`），`source` 标记来源（显式 `add` 为 `user`，hook 候选为 `hook-candidate`）。缺少这些字段的旧规则默认 `seen_count: 1`、`source: user`；合法旧 `origin` 值会沿用（`origin: hook` 映射为 `hook-candidate`），未知或非法 `source` 先回退到合法 `origin`，否则回退 `user`。检索元数据增加 `always`（默认 `false`）、`reinforce_count`（缺省回退 `seen_count`）和 `hits`（默认 `0`）。
+- 规则带有 `risk`（`low`/`high`，缺字段的旧规则按 `high`），以及证据元数据：`seen_count` 记录重复触发次数（重复命中候选时递增；已生效规则在返工提示中命中时递增，并刷新 `updated_at`），`source` 标记来源（显式 `add` 为 `user`，hook 候选为 `hook-candidate`）。缺少这些字段的旧规则默认 `seen_count: 1`、`source: user`；合法旧 `origin` 值会沿用（`origin: hook` 映射为 `hook-candidate`），未知或非法 `source` 先回退到合法 `origin`，否则回退 `user`。检索元数据增加 `always`（默认 `false`）、`reinforce_count`（缺省回退 `seen_count`）和 `hits`（默认 `0`）。
 - 一键纠正：`mute <规则 ID> once --session ID`（CLI 或提示词一行）仅在指定会话屏蔽该规则，不删除历史；`unmute <规则 ID>` 默认清除所有会话与全局静音（传 `--session ID` 仅清该会话）。CLI 的 `once` 未提供 `--session` 或不带 `once` 传 `--session` 均会拒绝执行；提示词的 `mute`/`unmute` 会返回一行确认或错误反馈。每次注入决策在 `injection.log` 写入一行极简指纹（含 `[pr: injected 0 rules]`），便于追溯。当前用户指令始终最高优先。
 
 当前用户指令始终优先于已保存规则。如果已保存规则与当前指令冲突，Agent 必须披露冲突并询问是否停用旧规则。EchoBack 不声称能自动解决多条已保存规则之间的所有冲突；请用 `list` 查看，再禁用或删除不需要的规则。
@@ -373,7 +387,7 @@ B 阶段行为：
 
 如果旧宿主沙盒库存在于 `$CLAUDE_PLUGIN_DATA/rules.json`、`$PLUGIN_DATA/rules.json` 或 `$CODEX_HOME/echoback/rules.json`，且 home 库还不存在，助手会把旧库一次性复制到 home 库。已存在的 home 库绝不会被覆盖；`doctor` 会报告检测到的旧库。
 
-存储内容包括规则文本、项目标识、作用域（`project` 或 `global`）、状态、来源标记（`source`：`user` 或 `hook-candidate`，并同步保留 `origin` 别名）、证据/检索元数据（`seen_count`、`always`、`reinforce_count`、`hits`）、可选元数据（`tags`、`file_globs`、`supersedes`、`last_triggered_at`）和时间戳。`seen_count` 在 Python 与 JS 采用同一强制转换规则（ASCII 十进制字符串、整数截断、安全整数上界，非法或越界回退为 1）。对全局规则而言，`project_id` 是来源项目。B 阶段还包括不生效的候选文本；不包括原始对话转录。会话静音单独保存在规则库旁的 `session-mutes.json`，注入指纹保存在 `injection.log`。助手不按内容类型过滤规则文本。
+存储内容包括规则文本、项目标识、作用域（`project` 或 `global`）、状态、`risk`（`low` 或 `high`，缺字段的旧规则按 `high`）、来源标记（`source`：`user` 或 `hook-candidate`，并同步保留 `origin` 别名）、证据/检索元数据（`seen_count`、`always`、`reinforce_count`、`hits`）、可选元数据（`tags`、`file_globs`、`supersedes`、`last_triggered_at`）和时间戳。`seen_count` 在 Python 与 JS 采用同一强制转换规则（ASCII 十进制字符串、整数截断、安全整数上界，非法或越界回退为 1）。对全局规则而言，`project_id` 是来源项目。B 阶段还包括不生效的候选文本；不包括原始对话转录。会话静音单独保存在规则库旁的 `session-mutes.json`，注入指纹保存在 `injection.log`，自动批准审计记录保存在同目录的 `approval.log`。助手不按内容类型过滤规则文本。
 
 助手要求 Python 3.12-3.13（最低 3.12；Python 3.14 尚未支持或验证），只使用 Python 标准库和本地文件。不需要数据库、网络调用、模型训练或第三方包。
 

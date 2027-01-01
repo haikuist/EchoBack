@@ -42,7 +42,7 @@ DAY = "2026-12-30T00:00:00Z"
 OLD_DAY = "2026-01-01T00:00:00Z"
 
 EXPECTED_PUBLIC_RULE_KEYS = {
-    "id", "project_id", "project_name", "when", "then", "status", "scope",
+    "id", "project_id", "project_name", "when", "then", "status", "scope", "risk",
     "created_at", "updated_at", "origin", "source", "seen_count", "always",
     "reinforce_count", "hits", "tags", "file_globs", "supersedes",
     "last_triggered_at",

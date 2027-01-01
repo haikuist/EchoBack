@@ -45,6 +45,12 @@ class RepairRulesTests(unittest.TestCase):
         root = Path(self._temp.name)
         self.home = root / "home"
         self.home.mkdir()
+        # Legacy regression fixtures exercise the pre-tiered "all" approval mode.
+        config_dir = self.home / ".echoback"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        (config_dir / "config.json").write_text(
+            json.dumps({"approval_mode": "all"}), encoding="utf-8"
+        )
         self.project_a = root / "project-a"
         self.project_b = root / "project-b"
         (self.project_a / ".git").mkdir(parents=True)
@@ -132,6 +138,17 @@ class RepairRulesTests(unittest.TestCase):
         path.write_text(
             json.dumps({"version": 1, "rules": rules}, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
+        )
+        config_file = path.parent / "config.json"
+        if not config_file.exists():
+            config_file.write_text(
+                json.dumps({"approval_mode": "all"}), encoding="utf-8"
+            )
+
+    def use_all_mode(self, store: Path) -> None:
+        store.parent.mkdir(parents=True, exist_ok=True)
+        (store.parent / "config.json").write_text(
+            json.dumps({"approval_mode": "all"}), encoding="utf-8"
         )
 
     def make_rule(
@@ -3760,6 +3777,7 @@ process.stdout.write(JSON.stringify({
         project_arg = str(self.project_a.resolve())
         store = Path(self._temp.name) / "dsh-prestep" / "rules.json"
         store.parent.mkdir(parents=True)
+        self.use_all_mode(store)
         payload = {
             "agent": {"session": {"id": "sess-1", "header": {"cwd": project_arg}}},
             "messages": [
@@ -5863,6 +5881,7 @@ process.stdout.write(JSON.stringify({
         # JS parity: suggest twice -> suggested count 2; approve; suggest again
         # -> active count 3; repeated dismissed stays at its count.
         js_store = Path(self._temp.name) / "evidence-count-js" / "rules.json"
+        self.use_all_mode(js_store)
         config = {"rulesFile": str(js_store)}
         first = self.run_dsh_ops(
             [
@@ -9508,6 +9527,7 @@ process.stdout.write(JSON.stringify({
             "messages": [{"role": "user", "id": "msg-h01", "content": prompt}],
         }
         js_store = Path(self._temp.name) / "h01-dsh.json"
+        self.use_all_mode(js_store)
         js_result = self.run_dsh_ops(
             [
                 {
@@ -10825,6 +10845,7 @@ process.stdout.write(JSON.stringify({
 
     def test_capture_l01_add_updates_suggested_when_and_keeps_existing_candidates(self) -> None:
         case_b_store = Path(self._temp.name) / "l01-case-b.json"
+        self.use_all_mode(case_b_store)
         with mock.patch.dict(
             os.environ, {"PRESSURE_REPAIR_RULES_FILE": str(case_b_store)}
         ):
@@ -10859,6 +10880,7 @@ process.stdout.write(JSON.stringify({
             self.assertEqual(stored[0]["when"], "界面样式需要回退时")
 
         case_a_store = Path(self._temp.name) / "l01-case-a.json"
+        self.use_all_mode(case_a_store)
         with mock.patch.dict(
             os.environ, {"PRESSURE_REPAIR_RULES_FILE": str(case_a_store)}
         ):
@@ -11270,6 +11292,7 @@ process.stdout.write(JSON.stringify({
         )
 
         js_store = Path(self._temp.name) / "r03-dsh.json"
+        self.use_all_mode(js_store)
         js_config = {"rulesFile": str(js_store)}
         payloads = [
             {
@@ -11458,6 +11481,7 @@ process.stdout.write(JSON.stringify({
     # --- Capture second re-review fixes (R-01/R-02/N-01..N-03) ----------
 
     def _py_hook_in_store(self, prompt: str, store: Path) -> tuple[str, list[dict]]:
+        self.use_all_mode(store)
         with mock.patch.dict(os.environ, {"PRESSURE_REPAIR_RULES_FILE": str(store)}):
             code, out, err = self.run_main(
                 ["hook-user-prompt"],
@@ -11477,6 +11501,7 @@ process.stdout.write(JSON.stringify({
     def _dsh_hook_sequence(
         self, prompts: list[str], store: Path, session_prefix: str = "fix3"
     ) -> list[dict]:
+        self.use_all_mode(store)
         payloads = [
             {
                 "agent": {
@@ -12491,6 +12516,250 @@ process.stdout.write(JSON.stringify({
             self.assertIn("当前指令为准", injected, prompt)
             inj_log = (store.parent / "injection.log").read_text(encoding="utf-8")
             self.assertIn(rule_id, inj_log, prompt)
+
+    def test_tiered_approval_modes_and_risk_audit_log_python(self) -> None:
+        config_file = self.store_path.parent / "config.json"
+        config_file.write_text(json.dumps({"approval_mode": "tiered"}), encoding="utf-8")
+        audit_log = self.store_path.parent / "approval.log"
+
+        code, out, err = self.run_main(
+            ["hook-user-prompt"],
+            stdin=json.dumps({"cwd": str(self.project_a), "prompt": "wrong again, keep the original data table"}),
+        )
+        self.assertEqual(code, 0, err)
+        rules = self.read_store()["rules"]
+        low_rule = next(r for r in rules if "keep the original data table" in r["then"])
+        self.assertEqual(low_rule["status"], "on")
+        self.assertEqual(low_rule["risk"], "low")
+        self.assertEqual(low_rule["source"], "hook-candidate")
+        low_context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("risk: low", low_context)
+        self.assertIn("auto-approved", low_context)
+        records = [json.loads(line) for line in audit_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["rule_id"], low_rule["id"])
+        self.assertEqual(records[0]["risk"], "low")
+        self.assertEqual(records[0]["mode"], "tiered")
+
+        code, out, err = self.run_main(
+            ["hook-user-prompt"],
+            stdin=json.dumps({"cwd": str(self.project_a), "prompt": "you broke it, do not touch the navigation module"}),
+        )
+        self.assertEqual(code, 0, err)
+        high_rule = next(
+            r for r in self.read_store()["rules"] if "do not touch the navigation module" in r["then"]
+        )
+        self.assertEqual(high_rule["status"], "suggested")
+        self.assertEqual(high_rule["risk"], "high")
+        high_context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("risk: high", high_context)
+        self.assertIn("awaiting approval", high_context)
+        self.assertEqual(len(audit_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        config_file.write_text(json.dumps({"approval_mode": "all"}), encoding="utf-8")
+        RR.suggest_candidate("change the footer alignment", str(self.project_a))
+        all_rule = next(r for r in self.read_store()["rules"] if "change the footer alignment" in r["then"])
+        self.assertEqual(all_rule["status"], "suggested")
+        self.assertEqual(len(audit_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        config_file.write_text(json.dumps({"approval_mode": "auto"}), encoding="utf-8")
+        RR.suggest_candidate("never rename the sidebar", str(self.project_a))
+        auto_rule = next(r for r in self.read_store()["rules"] if "never rename the sidebar" in r["then"])
+        self.assertEqual(auto_rule["status"], "on")
+        self.assertEqual(auto_rule["risk"], "high")
+        records = [json.loads(line) for line in audit_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([record["mode"] for record in records], ["tiered", "auto"])
+        self.assertEqual(records[1]["rule_id"], auto_rule["id"])
+
+    def test_risk_classification_requires_all_low_conditions(self) -> None:
+        base = {
+            "scope": "project",
+            "always": False,
+            "then": "keep the header simple",
+        }
+        self.assertEqual(RR._classify_rule_risk(base), "low")
+        for change in (
+            {"scope": "global"},
+            {"always": True},
+            {"file_globs": ["src/*.py"]},
+            {"supersedes": "rule-old"},
+            {"then": "不要删除这个标题"},
+            {"then": "禁止提交临时文件"},
+            {"then": "Never delete this header"},
+            {"then": "Don't delete this header"},
+            {"then": "Do not delete this header"},
+            {"then": "MUST NOT delete this header"},
+        ):
+            with self.subTest(change=change):
+                rule = dict(base)
+                rule.update(change)
+                self.assertEqual(RR._classify_rule_risk(rule), "high")
+
+    def test_candidate_capture_disabled_and_default_scope_global(self) -> None:
+        off_store = Path(self._temp.name) / "capture-off" / "rules.json"
+        off_store.parent.mkdir(parents=True)
+        (off_store.parent / "config.json").write_text(
+            json.dumps({"candidate_capture": False}), encoding="utf-8"
+        )
+        with mock.patch.dict(os.environ, {"PRESSURE_REPAIR_RULES_FILE": str(off_store)}):
+            code, out, err = self.run_main(
+                ["hook-user-prompt"],
+                stdin=json.dumps({"cwd": str(self.project_a), "prompt": "wrong again, keep the header compact"}),
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "")
+        self.assertFalse(off_store.exists())
+
+        global_store = Path(self._temp.name) / "global-scope" / "rules.json"
+        global_store.parent.mkdir(parents=True)
+        (global_store.parent / "config.json").write_text(
+            json.dumps({"default_scope": "global", "candidate_capture": True, "approval_mode": "tiered"}),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"PRESSURE_REPAIR_RULES_FILE": str(global_store)}):
+            self.run_main(
+                ["hook-user-prompt"],
+                stdin=json.dumps({"cwd": str(self.project_a), "prompt": "wrong again, keep the header compact"}),
+            )
+            stored = json.loads(global_store.read_text(encoding="utf-8"))["rules"]
+            self.assertEqual(stored[0]["scope"], "global")
+            self.assertEqual(stored[0]["risk"], "high")
+            self.assertEqual(stored[0]["status"], "suggested")
+            code, out, err = self.run_main(
+                ["add", "--then", "keep the new rule global", "--project", str(self.project_a)]
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["rule"]["scope"], "global")
+
+    def test_injection_budget_config_values_python(self) -> None:
+        project = RR.project_identity(str(self.project_a))
+        rules = [
+            self.make_rule(
+                str(project["id"]), project["name"], f"rule-budget-{index}",
+                f"budget keyword action {index}", when="budget keyword",
+                updated_at=f"2026-12-20T00:00:{index:02d}Z",
+            )
+            for index in range(12)
+        ]
+        self.write_rule_store(self.store_path, rules)
+        config_file = self.store_path.parent / "config.json"
+        for budget, expected_dynamic in ((3, 1), (5, 3), (8, 6), (0, 10)):
+            with self.subTest(budget=budget):
+                config_file.write_text(json.dumps({"injection_budget": budget}), encoding="utf-8")
+                result = RR.retrieve_injection(str(self.project_a), "budget keyword")
+                self.assertEqual(len(result["resident"]), 2)
+                self.assertEqual(len(result["dynamic"]), expected_dynamic)
+
+    def test_auto_approved_low_candidate_uses_existing_dismiss(self) -> None:
+        config_file = self.store_path.parent / "config.json"
+        config_file.write_text(json.dumps({"approval_mode": "tiered"}), encoding="utf-8")
+        self.run_main(
+            ["hook-user-prompt"],
+            stdin=json.dumps({"cwd": str(self.project_a), "prompt": "wrong again, keep the original data table"}),
+        )
+        rule = self.read_store()["rules"][0]
+        self.assertEqual(rule["status"], "on")
+        self.assertEqual(rule["risk"], "low")
+        code, out, err = self.run_main(["dismiss", rule["id"], "--project", str(self.project_a)])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["rule"]["status"], "dismissed")
+        self.assertEqual(self.read_store()["rules"][0]["status"], "dismissed")
+
+    def test_dsh_tiered_config_budget_and_capture_parity(self) -> None:
+        js_store = Path(self._temp.name) / "dsh-tiered" / "rules.json"
+        self.use_all_mode(js_store)
+        config_file = js_store.parent / "config.json"
+        config = {"rulesFile": str(js_store)}
+        config_file.write_text(json.dumps({"approval_mode": "tiered"}), encoding="utf-8")
+        outcomes = self.run_dsh_ops(
+            [
+                {"name": "suggestCandidate", "args": [config, "keep the header simple", str(self.project_a)]},
+                {"name": "suggestCandidate", "args": [config, "never remove the header", str(self.project_a)]},
+            ]
+        )
+        for outcome in outcomes:
+            self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(outcomes[0]["result"]["rule"]["status"], "on")
+        self.assertEqual(outcomes[0]["result"]["rule"]["risk"], "low")
+        self.assertEqual(outcomes[1]["result"]["rule"]["status"], "suggested")
+        self.assertEqual(outcomes[1]["result"]["rule"]["risk"], "high")
+        approval_log = js_store.parent / "approval.log"
+        records = [json.loads(line) for line in approval_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["rule_id"], outcomes[0]["result"]["rule"]["id"])
+
+        config_file.write_text(json.dumps({"candidate_capture": False}), encoding="utf-8")
+        disabled = self.run_dsh_ops(
+            [{"name": "suggestCandidate", "args": [config, "another candidate", str(self.project_a)]}]
+        )[0]
+        self.assertTrue(disabled["ok"], disabled)
+        self.assertEqual(disabled["result"]["action"], "disabled")
+        self.assertEqual(len(json.loads(js_store.read_text(encoding="utf-8"))["rules"]), 2)
+
+        project = RR.project_identity(str(self.project_a))
+        rules = [
+            self.make_rule(
+                str(project["id"]), project["name"], f"rule-js-budget-{index}",
+                f"budget keyword action {index}", when="budget keyword",
+            )
+            for index in range(12)
+        ]
+        self.write_rule_store(js_store, rules)
+        for budget, expected in ((3, 1), (5, 3), (8, 6), (0, 12)):
+            with self.subTest(budget=budget):
+                config_file.write_text(json.dumps({"injection_budget": budget}), encoding="utf-8")
+                result = self.run_dsh_ops(
+                    [
+                        {
+                            "name": "relevantRules",
+                            "args": [config, str(project["id"]), "budget keyword", None],
+                        }
+                    ]
+                )[0]
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(len(result["result"]), expected)
+
+    def test_settings_html_contract(self) -> None:
+        text = (REPO_ROOT / "settings.html").read_text(encoding="utf-8")
+        for field in (
+            "approval_mode", "candidate_capture", "injection_budget",
+            "audit_reminder", "default_scope",
+        ):
+            self.assertIn(field, text)
+        for token in (
+            "showOpenFilePicker", "showSaveFilePicker", 'type="file"',
+            "download", "clipboard", "JSON.stringify", "tiered", "project", "global",
+        ):
+            self.assertIn(token, text)
+        self.assertNotIn("http://", text)
+        self.assertNotIn("https://", text)
+        self.assertIn("8 条（2 常驻 + 6 动态）", text)
+
+    def test_suggest_cli_uses_tiering_and_keeps_reflect_fields(self) -> None:
+        config_file = self.store_path.parent / "config.json"
+        config_file.write_text(json.dumps({"approval_mode": "tiered"}), encoding="utf-8")
+        code, out, err = self.run_main(
+            [
+                "suggest", "--when", "when reviewing the page", "--then",
+                "keep the title concise", "--project", str(self.project_a),
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        low = json.loads(out)["rule"]
+        self.assertEqual(low["when"], "when reviewing the page")
+        self.assertEqual(low["risk"], "low")
+        self.assertEqual(low["status"], "on")
+        self.assertTrue((self.store_path.parent / "approval.log").exists())
+        code, out, err = self.run_main(
+            [
+                "suggest", "--when", "when reviewing the page", "--then",
+                "never remove the title", "--project", str(self.project_a),
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        high = json.loads(out)["rule"]
+        self.assertEqual(high["risk"], "high")
+        self.assertEqual(high["status"], "suggested")
 
 if __name__ == "__main__":
     unittest.main()

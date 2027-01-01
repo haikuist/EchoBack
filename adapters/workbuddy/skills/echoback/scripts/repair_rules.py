@@ -75,7 +75,19 @@ SYNC_MAX_COUNT = MAX_SAFE_SEEN_COUNT
 _MIN_SYNC_TIMESTAMP_MS = -(1 << 60)
 INJECTION_HEADER_ZH = "若与用户当前显式指令冲突，以当前指令为准。"
 INJECTION_LOG_NAME = "injection.log"
+APPROVAL_LOG_NAME = "approval.log"
+CONFIG_NAME = "config.json"
 SESSION_MUTES_NAME = "session-mutes.json"
+APPROVAL_MODES = ("all", "tiered", "auto")
+INJECTION_BUDGETS = (0, 3, 5, 8)
+AUDIT_REMINDERS = ("off", "weekly", "monthly")
+DEFAULT_CONFIG = {
+    "approval_mode": "tiered",
+    "candidate_capture": True,
+    "injection_budget": 8,
+    "audit_reminder": "off",
+    "default_scope": "project",
+}
 STRING_RULE_FIELDS = (
     "id", "project_id", "project_name", "when", "then",
     "status", "created_at", "updated_at",
@@ -528,6 +540,36 @@ def _rule_hits(rule: Dict[str, Any]) -> int:
     return value if value is not None else 0
 
 
+_LOW_RISK_EN_RE = re.compile(
+    r"(?<![a-z0-9_])(?:never|don['’]t|do not|must not)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+_LOW_RISK_CJK = ("不要", "禁止")
+
+
+def _rule_risk(rule: Dict[str, Any]) -> str:
+    value = rule.get("risk") if isinstance(rule, dict) else None
+    return value if value in ("low", "high") else "high"
+
+
+def _classify_rule_risk(rule: Dict[str, Any]) -> str:
+    """Deterministic low-risk test from the fixed spec; any failure is high."""
+    if _rule_scope(rule) != "project":
+        return "high"
+    if _rule_always(rule):
+        return "high"
+    if _rule_file_globs(rule):
+        return "high"
+    if _rule_supersedes(rule):
+        return "high"
+    text = _normalize_text(rule.get("then", "")).casefold()
+    if any(token in text for token in _LOW_RISK_CJK):
+        return "high"
+    if _LOW_RISK_EN_RE.search(text):
+        return "high"
+    return "low"
+
+
 def _ensure_project_scope_change_allowed(
     rule: Dict[str, Any], target_scope: str, allowed_project_ids: Any
 ) -> None:
@@ -710,6 +752,45 @@ def _store_location() -> Tuple[Path, str]:
     # writes. Host sandbox paths (PLUGIN_DATA, CLAUDE_PLUGIN_DATA, CODEX_HOME)
     # are only detected as legacy sources for one-time migration.
     return Path.home() / ".echoback" / "rules.json", "default"
+
+
+def config_path() -> Path:
+    location, _source = _store_location()
+    return location.parent / CONFIG_NAME
+
+
+def _read_config() -> Dict[str, Any]:
+    """Read config.json beside the rule store; invalid data falls back per field."""
+    settings = dict(DEFAULT_CONFIG)
+    try:
+        data = json.loads(config_path().read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return settings
+    if not isinstance(data, dict):
+        return settings
+    value = data.get("approval_mode")
+    if isinstance(value, str) and value in APPROVAL_MODES:
+        settings["approval_mode"] = value
+    value = data.get("candidate_capture")
+    if isinstance(value, bool):
+        settings["candidate_capture"] = value
+    value = data.get("injection_budget")
+    if isinstance(value, int) and not isinstance(value, bool) and value in INJECTION_BUDGETS:
+        settings["injection_budget"] = value
+    value = data.get("audit_reminder")
+    if isinstance(value, str) and value in AUDIT_REMINDERS:
+        settings["audit_reminder"] = value
+    value = data.get("default_scope")
+    if isinstance(value, str) and value in SCOPES:
+        settings["default_scope"] = value
+    return settings
+
+
+def _dynamic_limit_from_config(settings: Dict[str, Any]) -> Optional[int]:
+    budget = settings.get("injection_budget", DEFAULT_CONFIG["injection_budget"])
+    if budget == 0:
+        return None
+    return max(0, int(budget) - MAX_RESIDENT_RULES)
 
 
 def _same_path(left: Path, right: Path) -> bool:
@@ -1191,6 +1272,7 @@ def _public_rule(rule: Dict[str, Any]) -> Dict[str, Any]:
         "then": rule["then"],
         "status": rule["status"],
         "scope": _rule_scope(rule),
+        "risk": _rule_risk(rule),
         "created_at": rule["created_at"],
         "updated_at": rule["updated_at"],
         "origin": _rule_source(rule),
@@ -1220,7 +1302,7 @@ def add_rule(
     when = _clean_field(when_raw, field="when", max_length=MAX_WHEN_CHARS, required=False)
     then = _clean_field(then_raw, field="then", max_length=MAX_THEN_CHARS, required=True)
     requested_scope = None if scope is None else _normalize_scope(scope)
-    new_scope = requested_scope or DEFAULT_SCOPE
+    new_scope = requested_scope or _read_config()["default_scope"]
     normalized_tags = _normalize_string_list(tags)
     normalized_globs = _normalize_string_list(file_globs)
     normalized_always = None if always is None else bool(always)
@@ -1295,6 +1377,7 @@ def add_rule(
                     if existing.get("then", "") != then:
                         existing["then"] = then
                     apply_extras(existing)
+                    existing["risk"] = _classify_rule_risk(existing)
                     existing["updated_at"] = _utc_now()
                     _write_store(path, store)
                     return {
@@ -1315,6 +1398,7 @@ def add_rule(
                         )
                     extras_changed = apply_extras(existing)
                     if extras_changed:
+                        existing["risk"] = _classify_rule_risk(existing)
                         existing["updated_at"] = _utc_now()
                         _write_store(path, store)
                     return {
@@ -1335,11 +1419,13 @@ def add_rule(
                     )
                     existing["scope"] = requested_scope
                     apply_extras(existing)
+                    existing["risk"] = _classify_rule_risk(existing)
                     existing["updated_at"] = _utc_now()
                     _write_store(path, store)
                     return {"action": "updated", "rule": _public_rule(existing)}
                 extras_changed = apply_extras(existing)
                 if extras_changed:
+                    existing["risk"] = _classify_rule_risk(existing)
                     existing["updated_at"] = _utc_now()
                     _write_store(path, store)
                     return {"action": "updated", "rule": _public_rule(existing)}
@@ -1372,6 +1458,7 @@ def add_rule(
             rule["file_globs"] = normalized_globs
         if supersedes_id:
             rule["supersedes"] = supersedes_id
+        rule["risk"] = _classify_rule_risk(rule)
         store["rules"].append(rule)
         _write_store(path, store)
     return {"action": "added", "rule": _public_rule(rule)}
@@ -1501,6 +1588,7 @@ def approve_rule(
                 changed = True
             if not changed:
                 return {"action": "unchanged", "rule": _public_rule(match)}
+            match["risk"] = _classify_rule_risk(match)
             match["updated_at"] = _utc_now()
             _write_store(path, store)
             return {"action": "approved", "rule": _public_rule(match)}
@@ -1514,6 +1602,7 @@ def approve_rule(
             match["then"] = requested_then
         if requested_always is not None:
             match["always"] = requested_always
+        match["risk"] = _classify_rule_risk(match)
         match["updated_at"] = _utc_now()
         _write_store(path, store)
     return {"action": "approved", "rule": _public_rule(match)}
@@ -1534,9 +1623,11 @@ def dismiss_rule(rule_id: str, project_start: Optional[str] = None) -> Dict[str,
             )
         if match["status"] == "dismissed":
             return {"action": "unchanged", "rule": _public_rule(match)}
-        if match["status"] != "suggested":
+        if match["status"] != "suggested" and not (
+            match["status"] == "on" and _rule_source(match) == "hook-candidate"
+        ):
             raise RuleError(
-                "Only suggested candidate rules can be dismissed; use disable or delete for approved rules."
+                "Only suggested or auto-approved candidate rules can be dismissed; use disable or delete for other approved rules."
             )
         match["status"] = "dismissed"
         match["updated_at"] = _utc_now()
@@ -1721,14 +1812,25 @@ def extract_candidate_rule(prompt: str) -> str:
     return candidate or selected[0][:MAX_THEN_CHARS].rstrip()
 
 
-def suggest_candidate(then_raw: str, project_start: Optional[str] = None) -> Dict[str, Any]:
+def suggest_candidate(
+    then_raw: str,
+    project_start: Optional[str] = None,
+    when_raw: str = "",
+    scope: Optional[str] = None,
+) -> Dict[str, Any]:
     then = _clean_field(then_raw, field="then", max_length=MAX_THEN_CHARS, required=True)
+    when = _clean_field(when_raw, field="when", max_length=MAX_WHEN_CHARS, required=False)
+    requested_scope = None if scope is None else _normalize_scope(scope)
+    settings = _read_config()
+    if not settings["candidate_capture"]:
+        return {"action": "disabled", "reason": "candidate capture is disabled", "rule": None}
+    mode = settings["approval_mode"]
     project = project_identity(project_start)
     allowed_project_ids = set(project_ids(project_start))
     path = store_path()
     with _store_lock(path):
         store = _read_store(path)
-        candidate_shape = {"when": "", "then": then}
+        candidate_shape = {"when": when, "then": then}
         for existing in store["rules"]:
             if not _rule_applies_to_project(existing, allowed_project_ids):
                 continue
@@ -1741,28 +1843,28 @@ def suggest_candidate(then_raw: str, project_start: Optional[str] = None) -> Dic
                 existing["reinforce_count"] = reinforce_count + 1
                 existing["updated_at"] = _utc_now()
                 existing["last_triggered_at"] = existing["updated_at"]
+                existing["risk"] = _classify_rule_risk(existing)
+                activated = mode == "auto" or (
+                    mode == "tiered" and existing["risk"] == "low"
+                )
+                if activated:
+                    existing["status"] = "on"
                 _write_store(path, store)
+                if activated:
+                    log_approval(existing, mode)
                 return {"action": "updated", "rule": _public_rule(existing)}
             if existing["status"] == "dismissed":
                 return {"action": "suppressed", "reason": "matching rule was dismissed", "rule": _public_rule(existing)}
             return {"action": "existing", "rule": _public_rule(existing)}
-        suggested_count = sum(
-            1
-            for rule in store["rules"]
-            if _rule_applies_to_project(rule, allowed_project_ids)
-            and rule["status"] == "suggested"
-        )
-        if suggested_count >= MAX_SUGGESTED_RULES:
-            return {"action": "capped", "reason": "suggested rule limit reached", "rule": None}
         now = _utc_now()
         rule = {
-            "id": _rule_id(project["id"], "", then),
+            "id": _rule_id(project["id"], when, then),
             "project_id": project["id"],
             "project_name": project["name"],
-            "when": "",
+            "when": when,
             "then": then,
             "status": "suggested",
-            "scope": DEFAULT_SCOPE,
+            "scope": requested_scope or settings["default_scope"],
             "created_at": now,
             "updated_at": now,
             "origin": "hook-candidate",
@@ -1773,8 +1875,22 @@ def suggest_candidate(then_raw: str, project_start: Optional[str] = None) -> Dic
             "hits": 0,
             "last_triggered_at": now,
         }
+        rule["risk"] = _classify_rule_risk(rule)
+        if mode == "auto" or (mode == "tiered" and rule["risk"] == "low"):
+            rule["status"] = "on"
+        if rule["status"] == "suggested":
+            suggested_count = sum(
+                1
+                for candidate in store["rules"]
+                if _rule_applies_to_project(candidate, allowed_project_ids)
+                and candidate["status"] == "suggested"
+            )
+            if suggested_count >= MAX_SUGGESTED_RULES:
+                return {"action": "capped", "reason": "suggested rule limit reached", "rule": None}
         store["rules"].append(rule)
         _write_store(path, store)
+        if rule["status"] == "on":
+            log_approval(rule, mode)
     return {"action": "created", "rule": _public_rule(rule)}
 
 
@@ -2056,6 +2172,41 @@ def log_injection_fingerprint(rule_ids: List[str]) -> str:
     except OSError:
         pass
     return fingerprint
+
+
+def log_approval(rule: Dict[str, Any], mode: str) -> None:
+    """Record an auto-approved candidate; logging must never break capture."""
+    try:
+        location, _source = _store_location()
+        target = location.parent / APPROVAL_LOG_NAME
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _chmod_private(target.parent, 0o700)
+        try:
+            if target.exists() and target.stat().st_size >= 1024 * 1024:
+                _replace_with_retry(target, target.with_name(target.name + ".1"))
+        except OSError:
+            pass
+        record = {
+            "ts": _utc_now(),
+            "event": "auto-approved",
+            "rule_id": rule.get("id"),
+            "risk": _rule_risk(rule),
+            "mode": mode,
+            "source": _rule_source(rule),
+        }
+        fd = os.open(str(target), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        _chmod_private(target, 0o600)
+    except Exception:
+        pass
 
 
 def _canonical_tag(value: Any) -> str:
@@ -2464,7 +2615,7 @@ def _rank_retrieval_entries(
     tags: List[str],
     tool: str,
     root: Optional[Path],
-    limit: int,
+    limit: Optional[int],
     exclude_ids: Optional[set] = None,
 ) -> List[Tuple[Dict[str, Any], Dict[str, int], Tuple[Any, ...]]]:
     query_tokens = _context_tokens(f"{prompt} {command} {tool}")
@@ -2502,13 +2653,15 @@ def _rank_retrieval_entries(
         )
         scored.append((rule, signals, rank))
     scored.sort(key=lambda item: item[2], reverse=True)
+    if limit is None:
+        return scored
     return scored[: max(0, limit)]
 
 
 def find_relevant_rules(
     project_id: str,
     prompt: str,
-    limit: int = MAX_RELEVANT_RULES,
+    limit: Optional[int] = None,
     allowed_project_ids: Optional[List[str]] = None,
     *,
     files: Any = None,
@@ -2548,6 +2701,8 @@ def find_relevant_rules(
     muted_ids = _muted_rule_ids(session_id)
     rules = _active_retrievable_rules(store, accepted, muted_ids)
     root = _project_root(project_start) if project_start else None
+    if limit is None:
+        limit = _dynamic_limit_from_config(_read_config())
     ranked = _rank_retrieval_entries(
         rules,
         prompt=prompt or "",
@@ -2647,7 +2802,7 @@ def retrieve_injection(
             tags=tag_list,
             tool=tool_text,
             root=root,
-            limit=MAX_DYNAMIC_RULES,
+            limit=_dynamic_limit_from_config(_read_config()),
             exclude_ids=resident_ids,
         )
         if resident_records:
@@ -3492,7 +3647,8 @@ def prompt_hook_context(
     has_rework = bool(normalized and _REWORK_SIGNAL_RE.search(normalized))
     candidate = None
     candidate_capped = False
-    candidate_text = extract_candidate_rule(prompt) if has_rework else ""
+    capture_enabled = _read_config()["candidate_capture"]
+    candidate_text = extract_candidate_rule(prompt) if (has_rework and capture_enabled) else ""
     if candidate_text:
         outcome = suggest_candidate(candidate_text, cwd)
         if outcome["action"] in ("created", "updated"):
@@ -3537,7 +3693,8 @@ def prompt_hook_context(
         _record_active_triggers(trigger_ids)
     if not candidate and not relevant and not candidate_capped:
         if (
-            matched_resident
+            not capture_enabled
+            or matched_resident
             or candidate_text
             or _is_question_only_prompt(prompt)
             or _is_pure_one_off_prompt(prompt)
@@ -3558,14 +3715,29 @@ def prompt_hook_context(
             "disclose the conflict and ask whether to disable the old rule."
         )
     if candidate is not None:
-        lines.append("Candidate rule for user approval (status: suggested; NOT active):")
-        lines.append(f"- {_format_rule(candidate)} [id: {candidate['id']}]")
-        lines.append(
-            "Do not treat this candidate as active or interrupt the current repair for it. "
-            "After completing the repair, ask once whether the user wants to approve or dismiss it; "
-            "if the wording needs changes or needs a when condition, use "
-            "`repair_rules.py approve <id> --when ... --then ...` or dismiss it."
-        )
+        candidate_risk = candidate.get("risk", "high")
+        if candidate.get("status") == "on":
+            lines.append(
+                f"Candidate rule auto-approved (risk: {candidate_risk}; "
+                "status: active; destination: auto-approved):"
+            )
+            lines.append(f"- {_format_rule(candidate)} [id: {candidate['id']}]")
+            lines.append(
+                "This candidate is already active for future turns. Do not interrupt the current repair for it; "
+                "if the user wants to undo it, tell them to use the existing mute or dismiss command."
+            )
+        else:
+            lines.append(
+                f"Candidate rule for user approval (risk: {candidate_risk}; "
+                "destination: awaiting approval; status: suggested; NOT active):"
+            )
+            lines.append(f"- {_format_rule(candidate)} [id: {candidate['id']}]")
+            lines.append(
+                "Do not treat this candidate as active or interrupt the current repair for it. "
+                "After completing the repair, ask once whether the user wants to approve or dismiss it; "
+                "if the wording needs changes or needs a when condition, use "
+                "`repair_rules.py approve <id> --when ... --then ...` or dismiss it."
+            )
     if candidate_capped:
         lines.append(
             f"Candidate rule queue is full ({MAX_SUGGESTED_RULES}/{MAX_SUGGESTED_RULES}). "
@@ -4379,7 +4551,7 @@ AUDIT_GUIDANCE = (
     "Audit is read-only and advisory: findings never approve, merge, disable, dismiss, or delete rules.",
     "Findings are not approvals: inspect rules with list first, then run explicit approve/disable/delete commands manually only after the user decides.",
     "Structure-first routing: before saving a rule, check whether tests, lint/type checks, schema, config, hooks, generators, or runtime assertions enforce it more reliably; route mechanical lessons to structure and keep EchoBack rules for recurring judgment preferences.",
-    "Fixed injection budget (2 resident + 6 dynamic), store schema version 1, and the suggested-candidate approval gate are unchanged.",
+    "Default injection budget is 2 resident + 6 dynamic; config.json injection_budget accepts 3/5/8/0 (0 = unlimited dynamic, resident stays 2), and approval_mode selects all/tiered/auto (default tiered) without changing store schema version 1.",
 )
 
 
@@ -5307,6 +5479,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="context file path; rules with matching file_globs take priority slots (repeatable)",
     )
 
+    suggest = subparsers.add_parser(
+        "suggest",
+        help="submit a candidate through the configured risk and approval policy",
+    )
+    suggest.add_argument("--when", default="", help="trigger situation for the candidate")
+    suggest.add_argument("--then", required=True, help="candidate action")
+    suggest.add_argument("--scope", choices=SCOPES, default=None, help="candidate scope (default: configured default_scope)")
+    suggest.add_argument("--project", default="", help="project path (default: current directory)")
+
     audit = subparsers.add_parser(
         "audit",
         help="read-only rule hygiene audit (reports findings without changing rules)",
@@ -5482,6 +5663,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 project_only=args.project_only,
                 tags=args.tag,
                 files=args.file,
+            )
+        elif args.command == "suggest":
+            result = suggest_candidate(
+                args.then, project, when_raw=args.when, scope=args.scope
             )
         elif args.command == "audit":
             result = audit_report(

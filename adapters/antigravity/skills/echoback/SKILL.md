@@ -159,7 +159,8 @@ as a substitute for evidence and repair.
 ## Approved rework rules
 
 Approved rules are prior user preferences for repeated project rework. A rule
-is a short if-then statement the user explicitly approved, with scope `project`
+is a short if-then statement the user explicitly approved (or a low-risk
+candidate auto-approved by the configured policy), with scope `project`
 (default) or `global`; legacy rules without a `scope` field default to
 `project`. `project` rules apply only in their project; `global` rules apply
 across projects, with `project_id` recording the originating project. Store the
@@ -272,13 +273,18 @@ directory and run from the current project root with Python 3.12-3.13 (minimum 3
   explicitly asks.
 
 The plugin `PreInvocation` hook listens for rework signals. It may save a
-`suggested` candidate rule, inject that candidate, and surface relevant approved
-rules. A suggested rule is not active. Do not interrupt the current repair to
-ask about it; after finishing the repair, ask once whether the user wants to
-approve or dismiss it. If the wording needs changes or needs a `when`, ask for
+candidate as `suggested` (high risk or `all` mode) or as active `on` (low risk
+in `tiered` mode, or any candidate in `auto` mode), then surface it with its
+`risk` and destination. A suggested rule is not active and still needs
+approval; an auto-approved rule is already active. Do not interrupt the current
+repair to ask about an auto-approved candidate — tell the user it is active
+and can be muted or dismissed. For a suggested candidate, after finishing the
+repair, ask once whether the user wants to approve or dismiss it. If the wording needs changes or needs a `when`, ask for
 the corrected wording and use `approve <id> --when ... --then ...` (or dismiss
 it) only after confirmation; do not leave a stale candidate pending. Do not
-auto-approve candidates. Before approving a candidate, apply the
+manually auto-approve a high-risk candidate outside the configured
+`approval_mode` (tiered low-risk and `auto` candidates are handled by the
+helper and recorded in `approval.log`). Before approving a candidate, apply the
 structure-first routing gate below: if a mechanical lesson belongs in a test,
 lint/type check, schema, or config, tell the user and let them choose
 `dismiss`, an external structural fix, or an explicit fallback `approve` —
@@ -286,9 +292,10 @@ never dismiss or approve without the user's choice. If the hook reports that
 the candidate queue is full (5/5), tell the user to run `list` and `approve`
 or `dismiss` older candidates before saving new ones.
 
-Injection is hybrid with a hard budget of eight rules: at most two **resident**
-slots at session start and at most three **dynamic** retrieval slots per task
-turn or tool/file context change. Resident slots only use active project-scoped
+Injection is hybrid with a hard budget of eight rules by default: at most two **resident**
+slots at session start and at most six **dynamic** retrieval slots per task
+turn or tool/file context change (the dynamic count comes from `config.json`
+`injection_budget`; `0` means unlimited dynamic, resident stays two). Resident slots only use active project-scoped
 rules (`scope=project`), preferring rules marked `always`, then the highest
 `reinforce_count`; global rules are never resident. Dynamic retrieval uses
 deterministic local signals only (file paths/globs, prompt and command
@@ -308,6 +315,12 @@ instruction. If a stored rule conflicts with the current instruction, you must
 follow the current instruction, explicitly disclose the conflict, and ask
 whether to disable the old rule. Otherwise do not announce the hooks or dump
 stored rules unless asked.
+
+## Approval modes, risk, and local settings
+
+`config.json` lives beside the rule store (default `~/.echoback/config.json`) and holds exactly five fields: `approval_mode` (`all`/`tiered`/`auto`, default `tiered`), `candidate_capture` (boolean, default `true`), `injection_budget` (`3`/`5`/`8`/`0`, default `8`; `0` means unlimited dynamic), `audit_reminder` (`off`/`weekly`/`monthly`, default `off`), and `default_scope` (`project`/`global`, default `project`). Missing or invalid fields fall back to defaults; never abort injection because of config. `injection_budget` overrides the dynamic limit (resident stays at most 2; dynamic = budget - 2); `default_scope` is the default for new rules/candidates.
+
+Every rule carries `risk`: `low`/`high` (legacy missing values read as `high`). Deterministic rule: low only when `scope=project`, `always=false`, no `file_globs`, no `supersedes`, and `then` contains none of `不要`, `禁止`, `never`, `don't`, `do not`, `must not` (case-insensitive); anything else is `high`. In `tiered` mode, low candidates become active immediately and write one JSON audit record to `approval.log` beside the store/log directory; high candidates remain `suggested` under the normal approval flow. `auto` activates every candidate and logs the same way; `all` preserves the old approve-everything behavior. When showing a candidate, always show its `risk` and destination (`auto-approved` or `awaiting approval`). Auto-approved candidates can be revoked with the existing `mute` or `dismiss` commands. Open `settings.html` at the repository root for the local bilingual switch page: it reads/writes `config.json` through browser file APIs when available and otherwise previews JSON for copy/download.
 
 ## Structure-first routing gate
 
@@ -396,6 +409,8 @@ Rules for a reflection pass:
    - explicit `always` flag (`always: false` by default; `always: true` only if
      proposing a resident red-line rule, and state that it occupies a
      session-start resident slot);
+   - its deterministic `risk` (`low`/`high`) and destination under the current
+     `approval_mode` (`auto-approved` / `awaiting approval`);
    - optional `--tag` and `--file-glob` metadata, and `--supersedes` if the
      draft is meant to replace an approved rule;
    - any matching existing `suggested` candidate id from `list` (propose
@@ -404,16 +419,22 @@ Rules for a reflection pass:
      alternative and landing spot if applicable, or why this belongs in
      EchoBack as a judgment preference or fallback rule (with the fallback
      reason stated).
-5. Present all drafts in **one summary** and ask for one explicit decision
-   (approve all, approve specific items/edits, or reject). Show the full
-   `when`/`then` and `always` value before asking; approval never extends to
-   items not shown or edits the user did not confirm (including an unshown
-   `always: true` flag).
-6. Persist **nothing before approval**: unapproved reflect drafts stay in the
-   conversation only — never write them to `rules.json`, notes files, or
-   project config. After the user explicitly approves specific items, persist
-   **only** those approved items using the `$RULES` absolute helper path from
+5. Present all drafts in **one summary**. Show the full `when`/`then` and
+   `always` value before asking; approval never extends to items not shown or
+   edits the user did not confirm (including an unshown `always: true` flag).
+   For `awaiting approval` drafts, ask for one explicit decision (approve all,
+   approve specific items/edits, or reject); `auto-approved` drafts still require
+   the summary to be shown before they are written.
+6. Persist **nothing before approval** for awaiting-approval items: unapproved
+   drafts stay in the conversation only — never write them to `rules.json`,
+   notes files, or project config. After showing the summary, persist
+   `auto-approved` drafts only through `suggest` (so risk and approval logging
+   stay authoritative), and persist awaiting-approval items only after the user
+   explicitly approves them, using the `$RULES` absolute helper path from
    item 1, run from the project root:
+   - auto-approved draft: `python "$RULES" suggest --when "..." --then "..."
+     [--scope project|global]` (no `--always`; low-risk auto-approved rules have
+     `always=false` and no globs/supersedes by definition);
    - new approved rule: `python "$RULES" add --when "..." --then "..."
      [--scope project|global] [--tag TAG] [--file-glob GLOB] [--supersedes ID]`
      — pass `--always` only when that displayed draft explicitly stated

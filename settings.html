@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EchoBack 设置 / Settings</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f5f2;
+    --panel: #ffffff;
+    --text: #1d252c;
+    --muted: #5c6773;
+    --border: #d8dde3;
+    --accent: #176b5b;
+    --accent-text: #ffffff;
+    --focus: #0b6e99;
+    --soft: #eef3f1;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14191d;
+      --panel: #1c2329;
+      --text: #e7edf2;
+      --muted: #a2afba;
+      --border: #38434d;
+      --accent: #56b8a2;
+      --accent-text: #0c1714;
+      --focus: #79c8ef;
+      --soft: #202b2d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  main { max-width: 780px; margin: 0 auto; padding: 32px 20px 56px; }
+  header { margin-bottom: 24px; }
+  h1 { font-size: 25px; line-height: 1.25; margin: 0 0 8px; letter-spacing: 0; }
+  h2 { font-size: 18px; margin: 0 0 16px; }
+  p { margin: 6px 0; }
+  .muted, .en { color: var(--muted); }
+  .en { display: block; font-size: 12px; font-weight: 400; line-height: 1.4; margin-top: 2px; }
+  .path { background: var(--soft); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; overflow-wrap: anywhere; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 20px; }
+  .setting { padding: 16px 0; border-top: 1px solid var(--border); }
+  .setting:first-of-type { border-top: 0; padding-top: 4px; }
+  .setting label, .setting .label { display: block; font-weight: 600; }
+  .setting select { margin-top: 10px; }
+  .check { display: flex; gap: 10px; align-items: flex-start; }
+  .check input { margin-top: 4px; width: 18px; height: 18px; accent-color: var(--accent); }
+  .check label { font-weight: 600; }
+  select, textarea, button {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+  }
+  select { min-width: 220px; padding: 8px 10px; }
+  textarea { width: 100%; min-height: 190px; margin-top: 12px; padding: 12px; resize: vertical; font: 13px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+  button { padding: 9px 14px; cursor: pointer; font-weight: 600; }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  #status { min-height: 24px; margin-top: 14px; overflow-wrap: anywhere; }
+  .note { margin-top: 18px; font-size: 13px; }
+  @media (max-width: 520px) { main { padding: 20px 14px 40px; } .panel { padding: 16px; } select { width: 100%; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>EchoBack 设置</h1>
+    <p class="en">EchoBack settings</p>
+    <p class="muted">配置文件与规则库 <strong>rules.json</strong> 同目录，默认是 <strong>~/.echoback/config.json</strong>。</p>
+    <p class="en">config.json sits beside rules.json; default location is ~/.echoback/config.json.</p>
+  </header>
+
+  <section class="panel" aria-labelledby="settings-title">
+    <h2 id="settings-title">功能开关<span class="en">Feature switches</span></h2>
+
+    <div class="setting">
+      <label for="approval_mode">候选批准模式<span class="en">Candidate approval mode</span></label>
+      <p class="muted">决定新候选是自动生效还是等待你批准。<span class="en">Controls whether new candidates take effect automatically or wait for approval.</span></p>
+      <select id="approval_mode">
+        <option value="all">全部批准（旧行为） / Approve everything</option>
+        <option value="tiered" selected>分层批准（低风险自动，高风险批准） / Tiered approval</option>
+        <option value="auto">全部自动生效 / Auto-activate everything</option>
+      </select>
+    </div>
+
+    <div class="setting">
+      <div class="check">
+        <input id="candidate_capture" type="checkbox" checked>
+        <div>
+          <label for="candidate_capture">自动提炼候选规则<span class="en">Extract candidate rules</span></label>
+          <p class="muted">关闭后不自动提炼候选，只能手动添加规则。<span class="en">When off, no candidates are extracted; rules are added manually.</span></p>
+        </div>
+      </div>
+    </div>
+
+    <div class="setting">
+      <label for="injection_budget">每轮注入预算<span class="en">Per-turn injection budget</span></label>
+      <p class="muted">限制每轮最多注入的规则数；常驻上限始终为 2 条，0 表示动态规则不限。<span class="en">Caps injected rules per turn; resident slots stay at 2 and 0 means unlimited dynamic rules.</span></p>
+      <select id="injection_budget">
+        <option value="3">3 条（2 常驻 + 1 动态） / 3 rules</option>
+        <option value="5">5 条（2 常驻 + 3 动态） / 5 rules</option>
+        <option value="8" selected>8 条（2 常驻 + 6 动态） / 8 rules</option>
+        <option value="0">0（动态不限） / Unlimited dynamic</option>
+      </select>
+    </div>
+
+    <div class="setting">
+      <label for="audit_reminder">规则审计提醒频率<span class="en">Rule audit reminder</span></label>
+      <p class="muted">设置提醒你运行只读规则审计的频率；关闭则不提醒。<span class="en">Sets how often to remind you to run the read-only rule audit; off disables reminders.</span></p>
+      <select id="audit_reminder">
+        <option value="off" selected>关闭 / Off</option>
+        <option value="weekly">每周 / Weekly</option>
+        <option value="monthly">每月 / Monthly</option>
+      </select>
+    </div>
+
+    <div class="setting">
+      <label for="default_scope">新规则默认作用域<span class="en">Default scope for new rules</span></label>
+      <p class="muted">决定新增规则和候选默认只在当前项目生效，还是在所有项目生效。<span class="en">Sets whether new rules and candidates default to this project or all projects.</span></p>
+      <select id="default_scope">
+        <option value="project" selected>当前项目 / This project</option>
+        <option value="global">所有项目 / All projects</option>
+      </select>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="io-title" style="margin-top: 18px;">
+    <h2 id="io-title">读取与保存<span class="en">Load and save</span></h2>
+    <p class="muted">支持浏览器文件系统 API 直接读写；不可用时会生成 JSON，你可以复制或下载后保存为 config.json。<span class="en">Uses the File System Access API when available; otherwise it generates JSON to copy or download as config.json.</span></p>
+    <div class="actions">
+      <button id="load" type="button">读取 config.json<span class="en">Load config.json</span></button>
+      <button id="save" class="primary" type="button">保存 config.json<span class="en">Save config.json</span></button>
+      <button id="download" type="button">下载 JSON<span class="en">Download JSON</span></button>
+      <button id="copy" type="button">复制 JSON<span class="en">Copy JSON</span></button>
+      <input id="file_picker" type="file" accept="application/json,.json" hidden>
+    </div>
+    <label for="preview" style="display:block; margin-top:16px; font-weight:600;">配置 JSON<span class="en">Configuration JSON</span></label>
+    <textarea id="preview" readonly aria-label="Configuration JSON"></textarea>
+    <div id="status" role="status" aria-live="polite"></div>
+    <p class="note muted">只需保存这五个字段；文件缺失或字段非法时 EchoBack 会自动使用默认值。<span class="en">Only these five fields are saved; missing files or invalid fields fall back to defaults.</span></p>
+  </section>
+</main>
+<script>
+(function () {
+  'use strict';
+  var DEFAULTS = {
+    approval_mode: 'tiered',
+    candidate_capture: true,
+    injection_budget: 8,
+    audit_reminder: 'off',
+    default_scope: 'project'
+  };
+  var controls = {
+    approval_mode: document.getElementById('approval_mode'),
+    candidate_capture: document.getElementById('candidate_capture'),
+    injection_budget: document.getElementById('injection_budget'),
+    audit_reminder: document.getElementById('audit_reminder'),
+    default_scope: document.getElementById('default_scope')
+  };
+  var preview = document.getElementById('preview');
+  var status = document.getElementById('status');
+  var filePicker = document.getElementById('file_picker');
+  var fileHandle = null;
+  var validBudgets = ['0', '3', '5', '8'];
+
+  function readForm() {
+    var budget = controls.injection_budget.value;
+    if (validBudgets.indexOf(budget) < 0) budget = '8';
+    return {
+      approval_mode: ['all', 'tiered', 'auto'].indexOf(controls.approval_mode.value) >= 0 ? controls.approval_mode.value : 'tiered',
+      candidate_capture: Boolean(controls.candidate_capture.checked),
+      injection_budget: budget === '0' ? 0 : parseInt(budget, 10),
+      audit_reminder: ['off', 'weekly', 'monthly'].indexOf(controls.audit_reminder.value) >= 0 ? controls.audit_reminder.value : 'off',
+      default_scope: controls.default_scope.value === 'global' ? 'global' : 'project'
+    };
+  }
+
+  function applyConfig(raw) {
+    var data = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+    controls.approval_mode.value = ['all', 'tiered', 'auto'].indexOf(data.approval_mode) >= 0 ? data.approval_mode : DEFAULTS.approval_mode;
+    controls.candidate_capture.checked = typeof data.candidate_capture === 'boolean' ? data.candidate_capture : DEFAULTS.candidate_capture;
+    controls.injection_budget.value = [0, 3, 5, 8].indexOf(data.injection_budget) >= 0 ? String(data.injection_budget) : String(DEFAULTS.injection_budget);
+    controls.audit_reminder.value = ['off', 'weekly', 'monthly'].indexOf(data.audit_reminder) >= 0 ? data.audit_reminder : DEFAULTS.audit_reminder;
+    controls.default_scope.value = data.default_scope === 'global' ? 'global' : 'project';
+    render();
+  }
+
+  function render() {
+    preview.value = JSON.stringify(readForm(), null, 2) + '\n';
+  }
+
+  function setStatus(zh, en, isError) {
+    status.textContent = zh + ' ' + en;
+    status.style.color = isError ? '#b3261e' : '';
+  }
+
+  function loadText(text) {
+    var raw = JSON.parse(text);
+    applyConfig(raw);
+    setStatus('已读取配置。', 'Configuration loaded.', false);
+  }
+
+  function parseAndLoad(text) {
+    try {
+      loadText(text);
+    } catch (error) {
+      applyConfig(DEFAULTS);
+      setStatus('配置文件无法解析，已在页面恢复默认值。', 'The file could not be parsed; defaults are selected on the page.', true);
+    }
+  }
+
+  function requestJsonDownload() {
+    var blob = new Blob([preview.value], { type: 'application/json' });
+    var url = URL.createObjectURL(blob);
+    var anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'config.json';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  }
+
+  function copyJson() {
+    var text = preview.value;
+    function fallback() {
+      var previous = document.activeElement;
+      preview.focus();
+      preview.select();
+      var copied = false;
+      try { copied = document.execCommand('copy'); } catch (error) { copied = false; }
+      preview.setSelectionRange(0, 0);
+      if (previous && previous.focus) previous.focus();
+      setStatus(copied ? '已复制 JSON，请粘贴保存为 config.json。' : '无法自动复制，请手动选中文本复制。',
+        copied ? 'JSON copied; paste it into config.json.' : 'Copy is unavailable; select and copy the text manually.', !copied);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        setStatus('已复制 JSON，请粘贴保存为 config.json。', 'JSON copied; paste it into config.json.', false);
+      }).catch(fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  async function loadWithPicker() {
+    if (typeof window.showOpenFilePicker === 'function') {
+      try {
+        var handles = await window.showOpenFilePicker({
+          multiple: false,
+          types: [{ description: 'EchoBack config', accept: { 'application/json': ['.json'] } }]
+        });
+        fileHandle = handles[0];
+        var file = await fileHandle.getFile();
+        parseAndLoad(await file.text());
+        return;
+      } catch (error) {
+        if (error && error.name === 'AbortError') return;
+      }
+    }
+    filePicker.value = '';
+    filePicker.click();
+  }
+
+  async function saveConfig() {
+    render();
+    var text = preview.value;
+    if (fileHandle && typeof fileHandle.createWritable === 'function') {
+      try {
+        var writable = await fileHandle.createWritable();
+        await writable.write(text);
+        await writable.close();
+        setStatus('已写入 config.json。', 'config.json saved.', false);
+        return;
+      } catch (error) {
+        if (error && error.name === 'AbortError') return;
+      }
+    }
+    if (typeof window.showSaveFilePicker === 'function') {
+      try {
+        var handle = await window.showSaveFilePicker({
+          suggestedName: 'config.json',
+          types: [{ description: 'EchoBack config', accept: { 'application/json': ['.json'] } }]
+        });
+        var writable2 = await handle.createWritable();
+        await writable2.write(text);
+        await writable2.close();
+        fileHandle = handle;
+        setStatus('已写入 config.json。', 'config.json saved.', false);
+        return;
+      } catch (error) {
+        if (error && error.name === 'AbortError') return;
+      }
+    }
+    setStatus('浏览器不能直接写文件，已生成 JSON；请复制文本或点击“下载 JSON”。',
+      'Direct file writing is unavailable; JSON is ready to copy or download.', false);
+  }
+
+  filePicker.addEventListener('change', function () {
+    var file = filePicker.files && filePicker.files[0];
+    if (!file) return;
+    file.text().then(function (text) {
+      fileHandle = null;
+      parseAndLoad(text);
+    }).catch(function () {
+      setStatus('读取文件失败，请重试。', 'Could not read the file; try again.', true);
+    });
+  });
+
+  Object.keys(controls).forEach(function (key) {
+    controls[key].addEventListener('change', render);
+    controls[key].addEventListener('input', render);
+  });
+  document.getElementById('load').addEventListener('click', loadWithPicker);
+  document.getElementById('save').addEventListener('click', saveConfig);
+  document.getElementById('download').addEventListener('click', function () { render(); requestJsonDownload(); });
+  document.getElementById('copy').addEventListener('click', copyJson);
+
+  applyConfig(DEFAULTS);
+  setStatus('请选择本地 config.json，或直接编辑后保存。', 'Choose a local config.json or edit and save the defaults.', false);
+})();
+</script>
+</body>
+</html>

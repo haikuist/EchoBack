@@ -63,7 +63,19 @@ const projectIdAliases = new Map();
 const INTEGER_LITERAL_RE = /^-?(?:0|[1-9]\d*)$/;
 const INJECTION_HEADER_ZH = '若与用户当前显式指令冲突，以当前指令为准。';
 const INJECTION_LOG_NAME = 'injection.log';
+const APPROVAL_LOG_NAME = 'approval.log';
+const CONFIG_NAME = 'config.json';
 const SESSION_MUTES_NAME = 'session-mutes.json';
+const APPROVAL_MODES = ['all', 'tiered', 'auto'];
+const INJECTION_BUDGETS = [0, 3, 5, 8];
+const AUDIT_REMINDERS = ['off', 'weekly', 'monthly'];
+const DEFAULT_CONFIG = Object.freeze({
+  approval_mode: 'tiered',
+  candidate_capture: true,
+  injection_budget: 8,
+  audit_reminder: 'off',
+  default_scope: 'project',
+});
 const MAX_MUTED_SESSIONS = 200;
 const LATIN_TOKEN_RE = /[a-z0-9]+/g;
 const SHARED_WHITESPACE_CHARS = '\\t\\n\\v\\f\\r \\u001c-\\u001f\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
@@ -1751,6 +1763,38 @@ function storePath(config) {
   return location.file;
 }
 
+function configPath(config) {
+  return path.join(path.dirname(resolveStoreLocation(config).file), CONFIG_NAME);
+}
+
+function readSettings(config) {
+  const settings = { ...DEFAULT_CONFIG };
+  try {
+    const data = JSON.parse(String(fs.readFileSync(configPath(config), 'utf8')).replace(/^\uFEFF/, ''));
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return settings;
+    if (typeof data.approval_mode === 'string' && APPROVAL_MODES.includes(data.approval_mode)) {
+      settings.approval_mode = data.approval_mode;
+    }
+    if (typeof data.candidate_capture === 'boolean') settings.candidate_capture = data.candidate_capture;
+    if (Number.isInteger(data.injection_budget) && INJECTION_BUDGETS.includes(data.injection_budget)) {
+      settings.injection_budget = data.injection_budget;
+    }
+    if (typeof data.audit_reminder === 'string' && AUDIT_REMINDERS.includes(data.audit_reminder)) {
+      settings.audit_reminder = data.audit_reminder;
+    }
+    if (data.default_scope === 'project' || data.default_scope === 'global') {
+      settings.default_scope = data.default_scope;
+    }
+  } catch { /* missing or invalid config uses defaults */ }
+  return settings;
+}
+
+function dynamicLimitFromSettings(settings) {
+  return settings.injection_budget === 0
+    ? null
+    : Math.max(0, settings.injection_budget - MAX_RESIDENT_RULES);
+}
+
 function canonicalizeProjectPath(root, platform = process.platform) {
   let canonical = root.replace(/\\/g, '/').replace(/\/+$/, '');
   if (platform === 'win32' || platform === 'darwin') canonical = casefoldText(canonical);
@@ -1900,6 +1944,24 @@ function ruleAlways(rule) {
     return ['1', 'true', 'yes', 'on'].includes(casefoldText(trimSharedText(value)));
   }
   return false;
+}
+
+const LOW_RISK_EN_RE = /(?<![a-z0-9_])(?:never|don['’]t|do not|must not)(?![a-z0-9_])/i;
+const LOW_RISK_CJK = ['不要', '禁止'];
+
+function ruleRisk(rule) {
+  return rule && (rule.risk === 'low' || rule.risk === 'high') ? rule.risk : 'high';
+}
+
+function classifyRuleRisk(rule) {
+  if (ruleScope(rule) !== 'project') return 'high';
+  if (ruleAlways(rule)) return 'high';
+  if (ruleFileGlobs(rule).length) return 'high';
+  if (ruleSupersedes(rule)) return 'high';
+  const text = casefoldText(normalizeText(rule.then || ''));
+  if (LOW_RISK_CJK.some((token) => text.includes(token))) return 'high';
+  if (LOW_RISK_EN_RE.test(text)) return 'high';
+  return 'low';
 }
 
 function ruleReinforceCount(rule) {
@@ -2825,6 +2887,31 @@ function logInjectionFingerprint(config, ruleIds) {
   return fingerprint;
 }
 
+function logApproval(config, rule, mode) {
+  try {
+    const location = resolveStoreLocation(config);
+    const target = path.join(path.dirname(location.file), APPROVAL_LOG_NAME);
+    ensurePrivateDir(path.dirname(target));
+    try {
+      if (fs.existsSync(target) && fs.statSync(target).size >= MAX_LOG_BYTES) {
+        const rotated = `${target}.1`;
+        fs.renameSync(target, rotated);
+        try { fs.chmodSync(rotated, 0o600); } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    const record = {
+      ts: utcNow(),
+      event: 'auto-approved',
+      rule_id: rule.id,
+      risk: ruleRisk(rule),
+      mode,
+      source: ruleSource(rule),
+    };
+    fs.appendFileSync(target, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(target, 0o600); } catch { /* ignore */ }
+  } catch { /* logging must never break capture */ }
+}
+
 function canonicalTag(value) {
   const text = casefoldText(normalizeText(value));
   if (!text) return '';
@@ -3230,6 +3317,7 @@ function rankRetrievalEntries(rules, options) {
     b.rank,
     ['primary', 'primaryHits', 'keywordHits', 'tagHits', 'reinforce', 'ts', 'hits', 'updated', 'id'],
   ));
+  if (options.limit == null) return scored;
   return scored.slice(0, Math.max(0, options.limit));
 }
 
@@ -3442,6 +3530,7 @@ function publicRule(rule) {
     then: rule.then,
     status: rule.status,
     scope: ruleScope(rule),
+    risk: ruleRisk(rule),
     created_at: rule.created_at,
     updated_at: rule.updated_at,
     origin: ruleSource(rule),
@@ -3506,7 +3595,7 @@ export async function addRule(config, whenRaw, thenRaw, cwd, scope = null, extra
   const when = cleanRuleField(whenRaw, 'when', MAX_WHEN_CHARS, false);
   const then = cleanRuleField(thenRaw, 'then', MAX_THEN_CHARS, true);
   const requestedScope = scope === null || scope === undefined ? null : normalizeScope(scope);
-  const newScope = requestedScope === null ? DEFAULT_SCOPE : requestedScope;
+  const newScope = requestedScope === null ? readSettings(config).default_scope : requestedScope;
   const extrasProvided = {
     tags: Boolean(
       extras && Object.prototype.hasOwnProperty.call(extras, 'tags')
@@ -3652,6 +3741,7 @@ export async function addRule(config, whenRaw, thenRaw, cwd, scope = null, extra
     if (extraTags.length) rule.tags = extraTags;
     if (extraGlobs.length) rule.file_globs = extraGlobs;
     if (extraSupersedes) rule.supersedes = extraSupersedes;
+    rule.risk = classifyRuleRisk(rule);
     store.rules.push(rule);
     return { write: true, result: { action: 'added', rule: publicRule(rule) } };
   });
@@ -3699,6 +3789,7 @@ export async function approveRule(config, ruleIdValue, cwd, scope = null, extras
       if (!changed) {
         return { write: false, result: { action: 'unchanged', rule: publicRule(match) } };
       }
+      match.risk = classifyRuleRisk(match);
       match.updated_at = utcNow();
       return { write: true, result: { action: 'approved', rule: publicRule(match) } };
     }
@@ -3707,12 +3798,14 @@ export async function approveRule(config, ruleIdValue, cwd, scope = null, extras
     if (requestedWhen !== null) match.when = requestedWhen;
     if (requestedThen !== null) match.then = requestedThen;
     if (requestedAlways !== null) match.always = requestedAlways;
+    match.risk = classifyRuleRisk(match);
     match.updated_at = utcNow();
     return { write: true, result: { action: 'approved', rule: publicRule(match) } };
   });
 }
 
-function suggestCandidateInStore(project, store, then) {
+function suggestCandidateInStore(project, store, then, settings) {
+  const mode = settings.approval_mode;
   const shape = { when: '', then };
   const accepted = new Set(acceptedProjectIds(project));
   for (const existing of store.rules) {
@@ -3725,18 +3818,19 @@ function suggestCandidateInStore(project, store, then) {
       existing.reinforce_count = reinforceCount + 1;
       existing.updated_at = utcNow();
       existing.last_triggered_at = existing.updated_at;
-      return { write: true, result: { action: 'updated', rule: publicRule(existing), project } };
+      existing.risk = classifyRuleRisk(existing);
+      const activated = mode === 'auto' || (mode === 'tiered' && existing.risk === 'low');
+      if (activated) existing.status = 'on';
+      return {
+        write: true,
+        result: { action: 'updated', rule: publicRule(existing), project },
+        ...(activated ? { approval: { rule: existing, mode } } : {}),
+      };
     }
     if (existing.status === 'dismissed') {
       return { write: false, result: { action: 'suppressed', rule: publicRule(existing), project } };
     }
     return { write: false, result: { action: 'existing', rule: publicRule(existing), project } };
-  }
-  const suggestedCount = store.rules.filter(
-    (r) => ruleAppliesToProject(r, accepted) && r.status === 'suggested',
-  ).length;
-  if (suggestedCount >= MAX_SUGGESTED_RULES) {
-    return { write: false, result: { action: 'capped', rule: null, project } };
   }
   const now = utcNow();
   const rule = {
@@ -3746,7 +3840,7 @@ function suggestCandidateInStore(project, store, then) {
     when: '',
     then,
     status: 'suggested',
-    scope: DEFAULT_SCOPE,
+    scope: settings.default_scope,
     created_at: now,
     updated_at: now,
     origin: 'hook-candidate',
@@ -3757,20 +3851,38 @@ function suggestCandidateInStore(project, store, then) {
     hits: 0,
     last_triggered_at: now,
   };
+  rule.risk = classifyRuleRisk(rule);
+  if (mode === 'auto' || (mode === 'tiered' && rule.risk === 'low')) rule.status = 'on';
+  if (rule.status === 'suggested') {
+    const suggestedCount = store.rules.filter(
+      (r) => ruleAppliesToProject(r, accepted) && r.status === 'suggested',
+    ).length;
+    if (suggestedCount >= MAX_SUGGESTED_RULES) {
+      return { write: false, result: { action: 'capped', rule: null, project } };
+    }
+  }
   store.rules.push(rule);
-  return { write: true, result: { action: 'created', rule: publicRule(rule), project } };
+  return {
+    write: true,
+    result: { action: 'created', rule: publicRule(rule), project },
+    ...(rule.status === 'on' ? { approval: { rule, mode } } : {}),
+  };
 }
 
 async function suggestCandidate(config, then, cwd) {
+  const settings = readSettings(config);
   const cleanedThen = cleanCandidateThen(then);
   const project = projectIdentity(cwd);
+  if (!settings.candidate_capture) {
+    return { action: 'disabled', reason: 'candidate capture is disabled', rule: null, project };
+  }
   const location = resolveStoreLocation(config);
   const file = location.file;
   return withStoreLockAsync(file, () => {
     for (let attempt = 0; ; attempt += 1) {
       if (location.defaultStore) migrateLegacyStoreLocked(file);
       const snapshot = readStoreSnapshot(file);
-      const outcome = suggestCandidateInStore(project, snapshot.store, cleanedThen);
+      const outcome = suggestCandidateInStore(project, snapshot.store, cleanedThen, settings);
       if (!outcome.write) return outcome.result;
       try {
         writeStore(file, snapshot.store, { expectedRaw: snapshot.raw });
@@ -3778,6 +3890,7 @@ async function suggestCandidate(config, then, cwd) {
         if (error && error.code === 'ECONFLICT' && attempt < 2) continue;
         throw error;
       }
+      if (outcome.approval) logApproval(config, outcome.approval.rule, outcome.approval.mode);
       return outcome.result;
     }
   });
@@ -3857,7 +3970,7 @@ function relevantRules(config, projectId, prompt, allowedProjectIds = null, cont
     ? path.resolve(String(options.root))
     : (projectObject && projectObject.root ? path.resolve(projectObject.root) : null);
   const limit = Number.isInteger(options.limit) && options.limit >= 0
-    ? options.limit : MAX_RELEVANT_RULES;
+    ? options.limit : dynamicLimitFromSettings(readSettings(config));
   const ranked = rankRetrievalEntries(rules, {
     prompt: prompt || '',
     files,
@@ -3893,6 +4006,8 @@ async function retrieveInjection(config, cwd, context = {}) {
   const command = typeof rawCommand === 'string' ? rawCommand : '';
   const tool = typeof rawTool === 'string' ? rawTool : '';
   const prompt = typeof context.prompt === 'string' ? context.prompt : '';
+  const settings = readSettings(config);
+  const dynamicLimit = dynamicLimitFromSettings(settings);
   let dynamicRecords = [];
   let matchedResidentRecords = [];
   if (!isExploratoryRequest(prompt, files, command, tags, tool)) {
@@ -3904,7 +4019,7 @@ async function retrieveInjection(config, cwd, context = {}) {
       tags,
       tool,
       root: path.resolve(project.root),
-      limit: MAX_DYNAMIC_RULES,
+      limit: dynamicLimit,
       excludeIds: residentIds,
     });
     if (residentRecords.length) {
@@ -4882,7 +4997,8 @@ export function apply(ctx, config = {}) {
       const acceptedProjectIdsForProject = acceptedProjectIds(project);
       let candidate = null;
       let candidateCapped = false;
-      const candidateText = hasRework ? extractCandidate(prompt) : '';
+      const captureEnabled = readSettings(config).candidate_capture;
+      const candidateText = hasRework && captureEnabled ? extractCandidate(prompt) : '';
       if (candidateText) {
         const outcome = await suggestCandidate(config, candidateText, cwd);
         if (outcome.action === 'created' || outcome.action === 'updated') candidate = outcome.rule;
@@ -4907,7 +5023,7 @@ export function apply(ctx, config = {}) {
       if (hasRework && triggerIds.length) {
         await recordRuleTriggers(config, triggerIds);
       }
-      const fallbackGuidance = hasRework && !candidate && !relevant.length && !candidateCapped
+      const fallbackGuidance = hasRework && captureEnabled && !candidate && !relevant.length && !candidateCapped
         && !matchedResident.length
         && !candidateText
         && !isQuestionOnlyPrompt(prompt)
@@ -4929,9 +5045,16 @@ export function apply(ctx, config = {}) {
           lines.push('If a stored rule conflicts with the current user instruction, you MUST explicitly disclose the conflict and ask whether to disable the old rule.');
         }
         if (candidate) {
-          lines.push('Candidate rule for user approval (status: suggested; NOT active):');
-          lines.push(`- ${formatRule(candidate)} [id: ${candidate.id}]`);
-          lines.push('Do not treat this candidate as active or interrupt the current repair for it. After completing the repair, ask once whether the user wants to approve or dismiss it; if the wording needs changes or needs a when condition, use `repair_rules.py approve <id> --when ... --then ...` or dismiss it.');
+          const candidateRisk = candidate.risk === 'low' ? 'low' : 'high';
+          if (candidate.status === 'on') {
+            lines.push(`Candidate rule auto-approved (risk: ${candidateRisk}; status: active; destination: auto-approved):`);
+            lines.push(`- ${formatRule(candidate)} [id: ${candidate.id}]`);
+            lines.push('This candidate is already active for future turns. Do not interrupt the current repair for it; if the user wants to undo it, tell them to use the existing mute or dismiss command.');
+          } else {
+            lines.push(`Candidate rule for user approval (risk: ${candidateRisk}; destination: awaiting approval; status: suggested; NOT active):`);
+            lines.push(`- ${formatRule(candidate)} [id: ${candidate.id}]`);
+            lines.push('Do not treat this candidate as active or interrupt the current repair for it. After completing the repair, ask once whether the user wants to approve or dismiss it; if the wording needs changes or needs a when condition, use `repair_rules.py approve <id> --when ... --then ...` or dismiss it.');
+          }
         }
         if (candidateCapped) {
           lines.push(`Candidate rule queue is full (${MAX_SUGGESTED_RULES}/${MAX_SUGGESTED_RULES}). Tell the user to approve or dismiss existing candidates before saving new ones.`);
