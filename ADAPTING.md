@@ -23,7 +23,7 @@ An adapter must provide three things, and must not change core behavior:
 1. **Skill loading.** The host loads `skills/echoback/SKILL.md`
    (plus a short host appendix: where the plugin root is, and the exact
    `repair_rules.py` commands for approve/dismiss/list on this host).
-2. **Hybrid injection (2 resident + up to 3 dynamic).** At session start
+2. **Hybrid injection (2 resident + up to 6 dynamic).** At session start
    (or system-prompt assembly), inject at most **2** resident active (`on`)
    project-scoped (`scope=project`) rules, preferring `always` then the
    highest `reinforce_count`; global rules are never resident. On each task

@@ -21,7 +21,7 @@ EchoBack 是套在模型外面的 harness，不是往链路里再塞一个模型
 ### 审批门就是设计本身
 
 - **不会自己生效。**检测到的返工候选只保存为 `suggested`，在你明确批准前始终不生效。被忽略、禁用或删除的规则不会自己复活。
-- **注入有上限。**混合预算为 5 条：会话开始最多 2 条常驻项目规则，每轮任务最多 3 条动态检索规则；零命中的动态槽位保持为空。已批准的文本不会膨胀成没有边界的记忆堆。
+- **注入有上限。**混合预算为 8 条：会话开始最多 2 条常驻项目规则，每轮任务最多 6 条动态检索规则；零命中的动态槽位保持为空。已批准的文本不会膨胀成没有边界的记忆堆。
 - **当前指令永远优先。**如果已保存的规则和你刚说的事冲突，Agent 必须披露冲突，并询问是否停用旧规则。
 - **确定性、可审计、不调额外模型。**助手只用 Python 标准库和本地文件；写入、合并、检索规则都不调用 LLM。每条规则都有状态和来源，可以用 `list` 查看，再禁用或删除。
 
@@ -257,7 +257,7 @@ $RULES = "C:\absolute\path\to\skills\echoback\scripts\repair_rules.py"
 | 按 ID 重新启用已批准规则 | `python "$RULES" enable rule-...` |
 | 用户明确确认后删除规则 | `python "$RULES" delete rule-... --yes` |
 | 预览当前项目的会话开始上下文 | `python "$RULES" context` |
-| 预览当前任务的混合注入（2 常驻 + 最多 3 动态） | `python "$RULES" retrieve [--prompt TEXT] [--file PATH] [--command SHELL] [--tag TAG] [--dry-run]` |
+| 预览当前任务的混合注入（2 常驻 + 最多 6 动态） | `python "$RULES" retrieve [--prompt TEXT] [--file PATH] [--command SHELL] [--tag TAG] [--dry-run]` |
 | 本次会话静音一条规则（不删除历史） | `python "$RULES" mute rule-... once --session ID` |
 | 清除会话静音 | `python "$RULES" unmute rule-... [--session ID]` |
 | 把已批准规则投影到 `CLAUDE.md`、`AGENTS.md`、`.cursorrules` 或 `.echoback/RULES.md` 的受管区块 | `python "$RULES" sync [--target NAME] [--tag TAG] [--file PATH] [--project-only] [--dry-run]` |
@@ -279,7 +279,7 @@ $RULES = "C:\absolute\path\to\skills\echoback\scripts\repair_rules.py"
 
 ### 规则卫生审计（`audit`）
 
-`audit` 是针对本地 JSON 规则库的确定性、只读卫生审计，补充 `status`（计数）与 `doctor`（安装诊断）。它不写规则或任何文件、不获取写锁也不创建 lock 文件、不写 `injection.log`/`session-mutes.json`，也不触发旧路径规则库迁移。规则库 schema `version: 1`、已存规则字段和 2 常驻 + 3 动态预算均不变。
+`audit` 是针对本地 JSON 规则库的确定性、只读卫生审计，补充 `status`（计数）与 `doctor`（安装诊断）。它不写规则或任何文件、不获取写锁也不创建 lock 文件、不写 `injection.log`/`session-mutes.json`，也不触发旧路径规则库迁移。规则库 schema `version: 1`、已存规则字段和 2 常驻 + 6 动态预算均不变。
 
 默认输出人类可读文本；`--json` 返回 `ok`、`project`、`store`、`show_all`、`thresholds`、`summary`（`total`/`store_total`/`counts`/`scopes`/`findings`/`by_severity`/`by_code`）、`findings`、`guidance`。每条 finding 包含 `code`、`severity`（`warning` 或 `info`）、`rule_ids`、`message` 和符号化的 `suggested_action`（如 `review_merge`、`review_disable`、`review_candidates`、`complete_when`、`review_supersedes`、`review_scope`、`review_tags`、`review_file_globs`、`review_metadata`、`review_rules`），不包含原始 `when`/`then` 正文，也不包含可直接执行的写命令。
 

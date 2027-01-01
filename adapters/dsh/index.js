@@ -3,7 +3,7 @@
 // Two mechanisms, mirroring the Codex/Claude hooks and the WorkBuddy adapter:
 //   1. A system-prompt section whose provider reads the shared rule store
 //      (~/.echoback/rules.json) and injects up to 2 resident project
-//      rules at assembly time, plus up to 3 dynamic rules per task turn.
+//      rules at assembly time, plus up to 6 dynamic rules per task turn.
 //   2. An agent/pre-step listener that watches user prompts for rework
 //      signals, stores a `suggested` candidate rule (never active until
 //      the user approves), and appends relevant approved rules plus a
@@ -27,7 +27,7 @@ export const inject = ['systemPrompt', 'agents'];
 
 const MAX_INJECTION_RULES = 5;
 const MAX_RESIDENT_RULES = 2;
-const MAX_DYNAMIC_RULES = 3;
+const MAX_DYNAMIC_RULES = 6;
 // Backwards-compatible name: session start now fills resident slots only.
 const MAX_LOAD_RULES = MAX_RESIDENT_RULES;
 const MAX_SUGGESTED_RULES = 5;

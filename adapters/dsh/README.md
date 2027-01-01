@@ -3,7 +3,7 @@
 DeepSeek Harness adapter for EchoBack 0.8.5.
 
 - System-prompt section injects up to 2 resident project rules at session
-  start; each task turn can retrieve up to 3 more dynamic rules (hard budget
+  start; each task turn can retrieve up to 6 more dynamic rules (hard budget
   2+3, and zero-hit dynamic slots stay empty).
 - `agent/pre-step` listener watches rework prompts; a clear rule cue
   becomes a `suggested` candidate (not active). After the repair the

@@ -1294,9 +1294,9 @@ class AuditRulesTests(unittest.TestCase):
     def test_product_invariants_schema_budget_and_stdlib_only(self) -> None:
         self.assertEqual(RR.STORE_VERSION, 1)
         self.assertEqual(RR.MAX_RESIDENT_RULES, 2)
-        self.assertEqual(RR.MAX_DYNAMIC_RULES, 3)
+        self.assertEqual(RR.MAX_DYNAMIC_RULES, 6)
         self.assertEqual(RR.MAX_SUGGESTED_RULES, 5)
-        self.assertEqual(RR.MAX_INJECTION_RULES, 5)
+        self.assertEqual(RR.MAX_INJECTION_RULES, 8)
         self.assertEqual(set(RR.STRING_RULE_FIELDS), {
             "id", "project_id", "project_name", "when", "then",
             "status", "created_at", "updated_at",
@@ -1406,7 +1406,7 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
         self.assertIn("Findings are not approvals", guidance)
         self.assertIn("list", guidance)
         self.assertIn("Structure-first routing", guidance)
-        self.assertIn("2 resident + 3 dynamic", guidance)
+        self.assertIn("2 resident + 6 dynamic", guidance)
 
     def test_skill_explicit_reflect_workflow_contract(self) -> None:
         skill = self._read("skills/echoback/SKILL.md")
@@ -1624,9 +1624,8 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
             self.assertEqual(current, baseline, rel)
         self.assertEqual(json.loads(self._read("package.json"))["version"], "0.8.5")
 
-        # No hook additions, no DSH JS changes, no CI loosening.
+        # No hook additions, no CI loosening. (adapters/dsh/index.js unpinned 2027-01-01: dynamic budget 3->6)
         for rel in (
-            "adapters/dsh/index.js",
             "hooks/hooks.json",
             "hooks/codex-hooks.json",
             ".github/workflows/ci.yml",
@@ -1650,7 +1649,6 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
             "adapters/dsh/package.json",
             "adapters/antigravity/plugin.json",
             "adapters/workbuddy/.codebuddy-plugin/plugin.json",
-            "adapters/dsh/index.js",
             "hooks/hooks.json",
             "hooks/codex-hooks.json",
             ".github/workflows/ci.yml",

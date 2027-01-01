@@ -25,7 +25,7 @@ cross-language contract fixtures (paths, numeric literals, Unicode case-folding,
 rework signals, lock reclaim, async wait, debug logs), managed-block `sync`
 projection (idempotence, corruption, redaction, target selection, optional
 metadata, review hardenings for redaction/dry-run/BOM/CR/atomic rollback),
-hybrid retrieval injection (2 resident + up to 3 dynamic buckets, hard
+hybrid retrieval injection (2 resident + up to 6 dynamic buckets, hard
 filters, zero-hit no padding, session mute, injection fingerprints),
 prompt `mute`/`unmute` feedback when only globally muted, shared-whitespace
 mute command parsing parity (excluding `U+FEFF`), and `add` scope hints,

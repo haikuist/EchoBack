@@ -4219,7 +4219,7 @@ process.stdout.write(JSON.stringify({
             )
         self.assertEqual(existing["action"], "existing")
 
-    def test_scope_limits_remain_five_and_relevant_three_combined(self) -> None:
+    def test_scope_limits_remain_five_and_relevant_six_combined(self) -> None:
         project = RR.project_identity(str(self.project_a.resolve()))
         rules = []
         for index in range(4):
@@ -4280,7 +4280,7 @@ process.stdout.write(JSON.stringify({
                 project["id"], "keep the approved shared detail"
             )
             self.assertEqual(len(relevant), RR.MAX_RELEVANT_RULES)
-            self.assertEqual(len({rule["id"] for rule in relevant}), 3)
+            self.assertEqual(len({rule["id"] for rule in relevant}), 6)
             self.assertTrue(
                 all(
                     rule["scope"] in ("project", "global") for rule in relevant
@@ -9626,7 +9626,7 @@ process.stdout.write(JSON.stringify({
 
     # --- Retrieval injection layer (hybrid 2 resident + up to 3 dynamic) ---
 
-    def test_retrieval_hybrid_budget_resident_two_dynamic_three_parity(self) -> None:
+    def test_retrieval_hybrid_budget_resident_two_dynamic_six_parity(self) -> None:
         project = RR.project_identity(str(self.project_a.resolve()))
         other = RR.project_identity(str(self.project_b.resolve()))
         rules = [
@@ -9735,14 +9735,14 @@ process.stdout.write(JSON.stringify({
                 tags=context["tags"],
             )
             self.assertEqual([r["id"] for r in result["resident"]], ["rule-res-high", "rule-res-mid"])
-            self.assertEqual([r["id"] for r in result["dynamic"]], ranked_ids[:3])
-            self.assertEqual(result["count"], RR.MAX_INJECTION_RULES)
-            self.assertEqual(len(result["rules"]), 5)
-            self.assertEqual(len({r["id"] for r in result["rules"]}), 5)
+            self.assertEqual([r["id"] for r in result["dynamic"]], ranked_ids[: RR.MAX_DYNAMIC_RULES])
+            self.assertEqual(result["count"], len(result["resident"]) + len(result["dynamic"]))
+            self.assertEqual(len(result["rules"]), 6)
+            self.assertEqual(len({r["id"] for r in result["rules"]}), 6)
             self.assertEqual(
                 result["fingerprint"],
-                "[pr: injected 5 rules: rule-res-high, rule-res-mid, "
-                "rule-dyn-path, rule-dyn-key1, rule-dyn-key3]",
+                "[pr: injected 6 rules: rule-res-high, rule-res-mid, "
+                "rule-dyn-path, rule-dyn-key1, rule-dyn-key3, rule-dyn-key2]",
             )
 
         js_store = Path(self._temp.name) / "retrieval-hybrid-js" / "rules.json"

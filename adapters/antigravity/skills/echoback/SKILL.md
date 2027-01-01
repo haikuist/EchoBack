@@ -286,7 +286,7 @@ never dismiss or approve without the user's choice. If the hook reports that
 the candidate queue is full (5/5), tell the user to run `list` and `approve`
 or `dismiss` older candidates before saving new ones.
 
-Injection is hybrid with a hard budget of five rules: at most two **resident**
+Injection is hybrid with a hard budget of eight rules: at most two **resident**
 slots at session start and at most three **dynamic** retrieval slots per task
 turn or tool/file context change. Resident slots only use active project-scoped
 rules (`scope=project`), preferring rules marked `always`, then the highest

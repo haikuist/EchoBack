@@ -14,7 +14,7 @@ Adapter package **1.0.0** wrapping EchoBack **0.8.5**
     `hookSpecificOutput.additionalContext`.
   - `UserPromptSubmit` handles rework and ordinary task contexts, extracts
     candidate rules on rework (status `suggested`, never auto-active), and
-    injects up to 3 dynamically retrieved approved rules.
+    injects up to 6 dynamically retrieved approved rules.
 - `hooks/pr_hook.py` — thin wrapper. WorkBuddy ad-hoc sessions run in
   timestamped folders (`D:\workbuddy\YYYY-MM-DD-HH-MM-SS`) and SessionStart
   stdin has no `cwd`, so the wrapper resolves a stable project directory

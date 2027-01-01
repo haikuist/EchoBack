@@ -276,7 +276,7 @@ The table uses Bash syntax. In PowerShell, use `python $RULES` instead of `pytho
 | Re-enable an approved rule by ID | `python "$RULES" enable rule-...` |
 | Delete a rule after explicit user confirmation | `python "$RULES" delete rule-... --yes` |
 | Preview the current project's session-start context | `python "$RULES" context` |
-| Preview hybrid injection (2 resident + up to 3 dynamic) for a task context | `python "$RULES" retrieve [--prompt TEXT] [--file PATH] [--command SHELL] [--tag TAG] [--dry-run]` |
+| Preview hybrid injection (2 resident + up to 6 dynamic) for a task context | `python "$RULES" retrieve [--prompt TEXT] [--file PATH] [--command SHELL] [--tag TAG] [--dry-run]` |
 | Mute a rule for the current session without deleting it | `python "$RULES" mute rule-... once --session ID` |
 | Clear a session mute | `python "$RULES" unmute rule-... [--session ID]` |
 | Project approved rules into a managed block in `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, or `.echoback/RULES.md` | `python "$RULES" sync [--target NAME] [--tag TAG] [--file PATH] [--project-only] [--dry-run]` |
@@ -315,7 +315,7 @@ Important command behavior:
 
 ### Rule hygiene audit (`audit`)
 
-`audit` is a deterministic, read-only hygiene report for the local JSON store. It complements `status` (counts) and `doctor` (installation checks); it never writes rules or files, never takes a write lock or creates lock files, never writes `injection.log`/`session-mutes.json`, and never triggers legacy store migration. Schema `version: 1`, stored rule fields, and the 2 resident + 3 dynamic budget are unchanged.
+`audit` is a deterministic, read-only hygiene report for the local JSON store. It complements `status` (counts) and `doctor` (installation checks); it never writes rules or files, never takes a write lock or creates lock files, never writes `injection.log`/`session-mutes.json`, and never triggers legacy store migration. Schema `version: 1`, stored rule fields, and the 2 resident + 6 dynamic budget are unchanged.
 
 By default `audit` prints human-readable text; `--json` returns machine-readable JSON with `ok`, `project`, `store`, `show_all`, `thresholds`, `summary` (total/store_total/counts/scopes/findings/by_severity/by_code), `findings`, and `guidance`. Each finding contains `code`, `severity` (`warning` or `info`), `rule_ids`, `message`, and a symbolic `suggested_action` (for example `review_merge`, `review_disable`, `review_candidates`, `complete_when`, `review_supersedes`, `review_scope`, `review_tags`, `review_file_globs`, `review_metadata`, `review_rules`). Findings never include raw `when`/`then` text or ready-to-run write commands.
 

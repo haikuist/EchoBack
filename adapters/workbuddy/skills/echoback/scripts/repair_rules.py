@@ -33,9 +33,9 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 MIN_PYTHON_VERSION = (3, 12)
 MAX_TESTED_PYTHON_VERSION = (3, 13)
 PYTHON_VERSION_RANGE = "3.12-3.13"
-MAX_INJECTION_RULES = 5
+MAX_INJECTION_RULES = 8
 MAX_RESIDENT_RULES = 2
-MAX_DYNAMIC_RULES = 3
+MAX_DYNAMIC_RULES = 6
 # Backwards-compatible name: session start now fills the resident slots only.
 MAX_LOAD_RULES = MAX_RESIDENT_RULES
 MAX_SUGGESTED_RULES = 5
@@ -2592,7 +2592,7 @@ def retrieve_injection(
     log_scope: str = "all",
     context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build the hybrid injection decision: up to 2 resident + 3 dynamic."""
+    """Build the hybrid injection decision: up to 2 resident + 6 dynamic."""
     _require_supported_python()
     if isinstance(context, dict):
         prompt = context.get("prompt", prompt) or ""
@@ -4379,7 +4379,7 @@ AUDIT_GUIDANCE = (
     "Audit is read-only and advisory: findings never approve, merge, disable, dismiss, or delete rules.",
     "Findings are not approvals: inspect rules with list first, then run explicit approve/disable/delete commands manually only after the user decides.",
     "Structure-first routing: before saving a rule, check whether tests, lint/type checks, schema, config, hooks, generators, or runtime assertions enforce it more reliably; route mechanical lessons to structure and keep EchoBack rules for recurring judgment preferences.",
-    "Fixed injection budget (2 resident + 3 dynamic), store schema version 1, and the suggested-candidate approval gate are unchanged.",
+    "Fixed injection budget (2 resident + 6 dynamic), store schema version 1, and the suggested-candidate approval gate are unchanged.",
 )
 
 
@@ -5192,7 +5192,7 @@ def build_parser() -> argparse.ArgumentParser:
     retrieve = subparsers.add_parser(
         "retrieve",
         aliases=["inject"],
-        help="compute hybrid injection (up to 2 resident + 3 dynamic rules) for a task context",
+        help="compute hybrid injection (up to 2 resident + 6 dynamic rules) for a task context",
     )
     retrieve.add_argument("--project", default="", help="project path (default: current directory)")
     retrieve.add_argument("--prompt", default="", help="current user prompt / task text")
