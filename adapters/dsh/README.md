@@ -1,6 +1,6 @@
 # dsh-echoback
 
-DeepSeek Harness adapter for EchoBack 0.8.5.
+DeepSeek Harness adapter for EchoBack 0.8.6.
 
 - System-prompt section injects up to 2 resident project rules at session
   start; each task turn can retrieve up to 6 more dynamic rules (hard budget

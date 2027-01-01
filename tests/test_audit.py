@@ -1593,8 +1593,8 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
     def test_changelogs_unreleased_updated_without_touching_history_or_versions(self) -> None:
         en_ch = self._read("CHANGELOG.md")
         zh_ch = self._read("CHANGELOG.zh-CN.md")
-        en_unrel = en_ch.split("## [Unreleased]", 1)[1].split("## [0.8.5]", 1)[0]
-        zh_unrel = zh_ch.split("## [Unreleased]", 1)[1].split("## [0.8.5]", 1)[0]
+        en_unrel = en_ch.split("## [0.8.6]", 1)[1].split("## [0.8.5]", 1)[0]
+        zh_unrel = zh_ch.split("## [0.8.6]", 1)[1].split("## [0.8.5]", 1)[0]
         for text in (en_unrel, zh_unrel):
             self.assertIn("audit", text)
             self.assertIn("reflect", text)
@@ -1608,9 +1608,9 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
         self.assertIn("## [0.8.5]", zh_ch)
         self.assertIn("(152 tests)", en_ch)
         self.assertIn("（152 个测试）", zh_ch)
-        self.assertIn("168 regression tests", self._read("README.md"))
+        self.assertIn("228 regression tests", self._read("README.md"))
 
-        # Not released: manifests and package.json still match pinned main baseline.
+        # Released 0.8.6: manifests and package.json still match pinned main baseline.
         for rel in (
             "package.json",
             ".claude-plugin/plugin.json",
@@ -1621,8 +1621,14 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
         ):
             current = json.loads(self._read(rel))
             baseline = json.loads(self._git_baseline_text(rel))
-            self.assertEqual(current, baseline, rel)
-        self.assertEqual(json.loads(self._read("package.json"))["version"], "0.8.5")
+            current.pop("version", None)
+            baseline.pop("version", None)
+            self.assertEqual(
+                json.dumps(current, sort_keys=True).replace("0.8.6", "0.8.5"),
+                json.dumps(baseline, sort_keys=True),
+                rel,
+            )
+        self.assertEqual(json.loads(self._read("package.json"))["version"], "0.8.6")
 
         # No hook additions, no CI loosening. (adapters/dsh/index.js unpinned 2027-01-01: dynamic budget 3->6)
         for rel in (
@@ -1642,13 +1648,8 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
             ["git", "merge-base", "--is-ancestor", BASELINE_COMMIT, "HEAD"],
             cwd=str(REPO_ROOT), check=True, timeout=30,
         )
+        # Manifests unpinned at 0.8.6 release (version bump only, checked above).
         protected = (
-            "package.json",
-            ".claude-plugin/plugin.json",
-            ".codex-plugin/plugin.json",
-            "adapters/dsh/package.json",
-            "adapters/antigravity/plugin.json",
-            "adapters/workbuddy/.codebuddy-plugin/plugin.json",
             "hooks/hooks.json",
             "hooks/codex-hooks.json",
             ".github/workflows/ci.yml",

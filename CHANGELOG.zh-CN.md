@@ -8,7 +8,7 @@
 - **0.4——安全的候选规则：**如果自动把每次返工线索都存成永久规则，误读或一次性抱怨会变成长期约束。候选只保持 `suggested` 状态，不会自动生效，修复结束后最多询问一次。
 - **0.5——多宿主适配：**只有一个宿主不够用。轻量适配包和 `ADAPTING.zh-CN.md` 把同样的行为带到更多宿主，同时保持同一个本地规则库。
 
-## [Unreleased]
+## [0.8.6] — 2027-01-01
 
 ### Added
 - 新增风险分级候选批准与本地设置：每条规则带 `risk`（`low`/`high`，旧数据缺字段按 `high`）；低风险必须同时满足项目作用域、`always=false`、无 file globs/supersedes，且 `then` 不含否定/禁止词。规则库旁的 `config.json` 只有五个字段：`approval_mode`（all/tiered/auto，默认 tiered）、`candidate_capture`（默认 true）、`injection_budget`（3/5/8/0，默认 8；常驻仍为 2，0 表示动态不限）、`audit_reminder`（off/weekly/monthly，默认 off）与 `default_scope`（project/global，默认 project）；缺失或非法字段安全回退。tiered 下低风险候选自动生效并在同目录 `approval.log` 追加 JSON 审计记录，高风险保持 `suggested`；auto 全部自动生效并记录，all 保持旧行为。自动生效规则可用现有命令忽略；仓库根目录 `settings.html` 可本地编辑五个字段，支持文件系统 API 或复制/下载 JSON。Python helper 与 DSH JS 保持等价。

@@ -1,6 +1,6 @@
 {
   "name": "dsh-echoback",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "private": true,
   "type": "module",
   "description": "EchoBack for DeepSeek Harness: injects user-approved rework rules and captures suggested candidates on rework prompts.",

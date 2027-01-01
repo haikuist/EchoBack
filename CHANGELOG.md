@@ -8,7 +8,7 @@ All notable changes to EchoBack are documented here. The format follows [Keep a 
 - **0.4 - safe candidates:** automatically saving every rework cue could turn a misread or one-off complaint into a permanent rule. Candidates stay `suggested`, never activate on their own, and the agent asks once after the repair.
 - **0.5 - host adapters:** one host was not enough. Thin adapters and `ADAPTING.md` bring the same behavior to more hosts without splitting the local rule store.
 
-## [Unreleased]
+## [0.8.6] — 2027-01-01
 
 ### Added
 - Risk-tiered candidate approval and local settings: every rule now carries `risk` (`low`/`high`, legacy missing values read as `high`); deterministic low-risk requires project scope, `always=false`, no file globs/supersedes, and no negation tokens in `then`. `config.json` beside the store has exactly `approval_mode` (all/tiered/auto, default tiered), `candidate_capture` (default true), `injection_budget` (3/5/8/0, default 8; resident stays 2 and 0 means unlimited dynamic), `audit_reminder` (off/weekly/monthly, default off), and `default_scope` (project/global, default project); missing or invalid fields fall back safely. Tiered low-risk candidates auto-activate and append a JSON audit record to `approval.log`; high-risk candidates stay `suggested`; auto mode activates all and logs; all mode preserves prior behavior. Auto-approved rules can be dismissed via existing commands, and `settings.html` at the repository root edits the five fields locally with file-system API or JSON copy/download fallback. Python helper and DSH JS stay in parity.

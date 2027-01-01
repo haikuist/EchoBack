@@ -1,6 +1,6 @@
 {
   "name": "echoback",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "description": "Recover from failed feedback with bounded repairs, hook-suggested project rules, and user-approved cross-session rule memory.",
   "author": {
     "name": "haikuist",

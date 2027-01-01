@@ -1,6 +1,6 @@
 # EchoBack — WorkBuddy adapter
 
-Adapter package **1.0.0** wrapping EchoBack **0.8.5**
+Adapter package **1.0.0** wrapping EchoBack **0.8.6**
 (https://github.com/haikuist/echoback) for WorkBuddy 5.13.2.
 
 ## What it does

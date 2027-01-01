@@ -28,7 +28,7 @@ Here, "harness" means the guardrails around the model: no extra model call to de
 
 That is the line between this and its neighbours. Memory layers that absorb observations automatically can drift without anyone signing off on the change. Harness frameworks that edit configuration on their own change the ground rules while you are mid-task. EchoBack keeps memory deliberately plain: human-approved text, stored locally, loaded under a cap, with no implicit drift.
 
-> **Version note:** the latest Release is **v0.8.5**. It is a review-fix release on top of the previous release: it keeps scoped rule evidence and metadata, managed-block sync, reliable correction capture, and hybrid retrieval injection (2 resident + up to 3 dynamic rules) with deterministic ranking, session mute, and injection fingerprints, and fixes review findings in trigger counting and resident deduplication, cross-language whitespace normalization, Python 3.10 version-guard bypass, sync tag/file hit parity, CLI and prompt mute/unmute contracts (including session unmute feedback while globally muted and U+FEFF-safe command parsing), Codex Windows hook command probing, zero-rule fingerprint logging, and unchanged-scope hint wording. It requires Python 3.12-3.13 and includes 168 regression tests.
+> **Version note:** the latest Release is **v0.8.6**. It adds risk-tiered candidate approval (low-risk rules auto-activate with an audit log, high-risk rules still wait for your approval), a local `settings.html` switches page, a read-only rule hygiene `audit`, explicit opt-in reflection, and a structure-first routing gate. Hybrid retrieval injection is now 2 resident + up to 6 dynamic rules (configurable). It requires Python 3.12-3.13 and includes 228 regression tests.
 
 ### Why rule memory exists
 
@@ -94,15 +94,15 @@ install both.
 
 #### Plugin: recommended, includes hooks
 
-For the current v0.8.5 Release:
+For the current v0.8.6 Release:
 
 ```bash
-codex plugin marketplace add haikuist/echoback --ref v0.8.5
+codex plugin marketplace add haikuist/echoback --ref v0.8.6
 codex plugin add echoback@echoback
 codex plugin list
 ```
 
-For unreleased `main`, replace `--ref v0.8.5` with `--ref main`. Start a new
+For unreleased `main`, replace `--ref v0.8.6` with `--ref main`. Start a new
 Codex session after installation so the bundled skill and hooks load. The
 marketplace uses `.agents/plugins/marketplace.json`, the plugin manifest is
 `.codex-plugin/plugin.json`, and the hook configuration is
@@ -147,12 +147,12 @@ claude plugin list
 
 Start a new session after installation to run the `SessionStart` hook. The plugin uses `.claude-plugin/plugin.json` and `hooks/hooks.json`.
 
-#### v0.8.5 Release archive: one-session plugin load
+#### v0.8.6 Release archive: one-session plugin load
 
-To test the exact v0.8.5 Release asset without a persistent installation:
+To test the exact v0.8.6 Release asset without a persistent installation:
 
 ```bash
-claude --plugin-url "https://github.com/haikuist/echoback/releases/download/v0.8.5/echoback-0.8.5.zip"
+claude --plugin-url "https://github.com/haikuist/echoback/releases/download/v0.8.6/echoback-0.8.6.zip"
 ```
 
 `--plugin-url` loads the archive for that session only. It does not install the
