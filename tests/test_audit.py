@@ -1630,11 +1630,13 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
             )
         self.assertEqual(json.loads(self._read("package.json"))["version"], "0.8.6")
 
-        # No hook additions, no CI loosening. (adapters/dsh/index.js unpinned 2027-01-01: dynamic budget 3->6)
+        # No hook additions. (.github/workflows/ci.yml unpinned 2027-01-01:
+        # fetch-depth 0 so the pinned-baseline git checks below can reach
+        # 6cc6572 under CI checkout; adapters/dsh/index.js unpinned
+        # 2027-01-01: dynamic budget 3->6)
         for rel in (
             "hooks/hooks.json",
             "hooks/codex-hooks.json",
-            ".github/workflows/ci.yml",
         ):
             self.assertEqual(
                 self._read(rel).replace("\r\n", "\n"),
@@ -1649,10 +1651,10 @@ class ReflectAndRoutingDocsTests(unittest.TestCase):
             cwd=str(REPO_ROOT), check=True, timeout=30,
         )
         # Manifests unpinned at 0.8.6 release (version bump only, checked above).
+        # ci.yml unpinned 2027-01-01 (fetch-depth 0, see above).
         protected = (
             "hooks/hooks.json",
             "hooks/codex-hooks.json",
-            ".github/workflows/ci.yml",
         )
         for rel in protected:
             base_blob = self._git_blob_sha(BASELINE_COMMIT, rel)
